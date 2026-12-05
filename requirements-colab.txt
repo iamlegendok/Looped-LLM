@@ -2,6 +2,7 @@
 # Qwen4-35B-A3B requires transformers >= 5.26.0.dev0 (main branch) + tiktoken for the native Qwen4 tokenizer.
 git+https://github.com/huggingface/transformers.git
 tiktoken>=0.8.0
+xgrammar
 accelerate>=1.4.0
 peft>=0.15.0
 datasets>=3.2.0
