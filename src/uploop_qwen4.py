@@ -323,10 +323,10 @@ class UpLoopQwen4DecoderLayer(GradientCheckpointingLayer):
     ):
         super().__init__()
         layer_type = getattr(layer, "layer_type", None)
-        if layer_type != "full_attention":
+        if layer_type not in ("full_attention", "indexed_attention") or not hasattr(layer, "self_attn"):
             raise ValueError(
                 f"Refusing to wrap layer {layer_idx} with layer_type={layer_type!r}! "
-                "Track B UpLoop must ONLY wrap 'full_attention' layers (never Gated DeltaNet)."
+                "Track B UpLoop must ONLY wrap full/indexed QSA attention layers (never Gated DeltaNet)."
             )
         if getattr(layer, "ple", None) is not None:
             raise ValueError(f"Refusing to wrap layer {layer_idx} because it owns a PLE n-gram module.")
