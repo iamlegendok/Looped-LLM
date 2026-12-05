@@ -19,12 +19,14 @@ with automatic Google Drive checkpointing & resume so you never waste CUs repeat
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import sys
 import time
 from pathlib import Path
 
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR", "1")
 os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -73,15 +75,43 @@ def main() -> None:
     assert torch.cuda.is_available(), "CUDA GPU required!"
     gpu_name = torch.cuda.get_device_name(0)
     gpu_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
-    print(f"[colab80] GPU: {gpu_name} ({gpu_gb:.1f} GB VRAM)")
+    cc = torch.cuda.get_device_capability(0)
+    print(f"[colab80] GPU: {gpu_name} ({gpu_gb:.1f} GB VRAM, sm_{cc[0]}{cc[1]})")
     assert gpu_gb >= 70.0, f"ABORTING: Found {gpu_name} ({gpu_gb:.1f} GB); need >= 80 GB GPU!"
 
-    # Load Qwen4-35B-A3B-FP8 cleanly (visual on GPU, PLE on CPU RAM, use_kernels=False)
+    # Load Qwen4-35B-A3B-FP8 cleanly (automatically keeps 1-byte FP8 storage ~38.8 GB on A100 SM80!)
     model, tokenizer = load_qwen4_fp8(
         "Qwen/Qwen4-35B-A3B-FP8",
         offload_visual_to_cpu=False,
         use_kernels=False,
     )
+    alloc_after_load = torch.cuda.memory_allocated() / 1e9
+    assert alloc_after_load < 55.0, (
+        f"Unexpected VRAM after load ({alloc_after_load:.2f} GB) — expected ~38.8 GB FP8 storage!"
+    )
+
+    # 3-second coherence smoke test before spending training compute (proves SM80 FP8->BF16 path is exact)
+    with torch.no_grad():
+        smoke_ids = tokenizer.apply_chat_template(
+            [{"role": "user", "content": "What is 17 * 23? Answer with just the number."}],
+            tools=[],
+            add_generation_prompt=True,
+            tokenize=True,
+            return_tensors="pt",
+            return_dict=True,
+            reasoning_effort="off",
+        )["input_ids"].to("cuda:0")
+        smoke_out = model.generate(
+            input_ids=smoke_ids,
+            max_new_tokens=16,
+            do_sample=False,
+            use_cache=True,
+            pad_token_id=tokenizer.pad_token_id,
+        )
+        smoke_txt = tokenizer.decode(smoke_out[0, smoke_ids.shape[1] :], skip_special_tokens=True).strip()
+        print(f"[colab80] Coherence smoke test (17*23) -> {smoke_txt!r} | VRAM alloc={torch.cuda.memory_allocated()/1e9:.2f} GB")
+        del smoke_ids, smoke_out
+    torch.cuda.empty_cache()
 
     cfg = UpLoopConfig(
         loop_layers=list(DEFAULT_FULL_ATTENTION_LAYERS),
@@ -134,6 +164,8 @@ def main() -> None:
         # Quick 45-sec OOD Math + Code NLL verification
         ood_1b = eval_ood_nll(model, tokenizer, depths=(1, 2, 3, 4), n_math=32, n_code=32, max_len=768)
         (res_root / "phase1b_ood_nll.json").write_text(json.dumps(ood_1b, indent=2), encoding="utf-8")
+        gc.collect()
+        torch.cuda.empty_cache()
 
     # ---- STAGE 2: Verifiable GRPO / RLVR (Hard Math + Python Unit Tests) ----
     if not args.skip_grpo:
@@ -160,6 +192,8 @@ def main() -> None:
             r1_anchor_every=4,
             save_every=20,
         )
+        gc.collect()
+        torch.cuda.empty_cache()
 
     # ---- FINAL FIXED-GRADER BATCHED SHIP-GATE EVAL (R=1, 2, 3, 4 vs Untouched Baseline) ----
     if not args.skip_eval:

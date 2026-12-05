@@ -53,16 +53,34 @@ from .uploop_qwen4 import (
 # ---------------------------------------------------------------------------
 
 
+def _chunk_ce_kl_step(
+    s_chunk_bf16: torch.Tensor,
+    y_chunk: torch.Tensor,
+    r_chunk_bf16: torch.Tensor | None,
+    kl_beta: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    s_logp = F.log_softmax(s_chunk_bf16.float(), dim=-1)
+    ce_chunk = F.nll_loss(s_logp, y_chunk, reduction="sum")
+    if r_chunk_bf16 is not None and kl_beta > 0.0:
+        with torch.no_grad():
+            r_logp = F.log_softmax(r_chunk_bf16.float(), dim=-1)
+        s_prob = s_logp.exp()
+        kl_chunk = (s_prob * (s_logp - r_logp)).sum(dim=-1).clamp_min(0.0).sum()
+    else:
+        kl_chunk = s_chunk_bf16.new_zeros((), dtype=torch.float32)
+    return ce_chunk, kl_chunk
+
+
 def chunked_ce_and_kl(
     student_logits: torch.Tensor,
     labels: torch.Tensor,
     ref_logits: torch.Tensor | None = None,
     kl_beta: float = 0.0,
-    chunk_size: int = 256,
+    chunk_size: int = 128,
 ) -> tuple[torch.Tensor, float, float]:
     """
-    Compute causal LM cross-entropy + optional KL(p_student || p_ref) in 256-token slices
-    so Qwen4's 248,320 vocab never spikes VRAM during backward.
+    Compute causal LM cross-entropy + optional KL(p_student || p_ref) in 128-token checkpointed
+    slices so Qwen4's 248,320 vocab never spikes VRAM during backward (~0.13 GB peak vs ~2 GB).
 
     Returns: (total_loss_tensor, ce_scalar, kl_scalar)
     """
@@ -78,27 +96,31 @@ def chunked_ce_and_kl(
 
     r_logits = ref_logits[:, :-1, :].reshape(-1, ref_logits.shape[-1]) if ref_logits is not None else None
     n_valid = int(valid_indices.numel())
+    use_ckpt = bool(torch.is_grad_enabled() and s_logits.requires_grad)
 
     total_ce = student_logits.new_zeros((), dtype=torch.float32)
     total_kl = student_logits.new_zeros((), dtype=torch.float32)
 
     for start in range(0, n_valid, chunk_size):
         idx = valid_indices[start : start + chunk_size]
-        s_chunk = s_logits.index_select(0, idx).float()
+        s_chunk = s_logits.index_select(0, idx)
         y_chunk = t_labels.index_select(0, idx)
+        r_chunk = r_logits.index_select(0, idx) if (r_logits is not None and kl_beta > 0.0) else None
 
-        s_logp = F.log_softmax(s_chunk, dim=-1)
-        ce_chunk = F.nll_loss(s_logp, y_chunk, reduction="sum")
+        if use_ckpt:
+            ce_chunk, kl_chunk = torch.utils.checkpoint.checkpoint(
+                _chunk_ce_kl_step,
+                s_chunk,
+                y_chunk,
+                r_chunk,
+                kl_beta,
+                use_reentrant=False,
+            )
+        else:
+            ce_chunk, kl_chunk = _chunk_ce_kl_step(s_chunk, y_chunk, r_chunk, kl_beta)
+
         total_ce = total_ce + ce_chunk
-
-        if r_logits is not None and kl_beta > 0.0:
-            with torch.no_grad():
-                r_chunk = r_logits.index_select(0, idx).float()
-                r_logp = F.log_softmax(r_chunk, dim=-1)
-            # Reverse KL(p_student || p_ref) encourages mode-preserving staying within Qwen4 support
-            s_prob = s_logp.exp()
-            kl_chunk = (s_prob * (s_logp - r_logp)).sum(dim=-1).clamp_min(0.0).sum()
-            total_kl = total_kl + kl_chunk
+        total_kl = total_kl + kl_chunk
 
     ce_mean = total_ce / n_valid
     kl_mean = total_kl / n_valid

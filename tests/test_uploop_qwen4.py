@@ -418,6 +418,17 @@ if HAS_TORCH:
             self.assertAlmostEqual(float(kl_only.item()), exact_kl, places=5)
             self.assertAlmostEqual(float(loss_c.item()), exact_ce + 0.3 * exact_kl, places=5)
 
+            # Verify checkpointed chunked_ce_and_kl backward gradients match exact unchunked gradients
+            loss_c.backward()
+            grad_chunked = s_logits.grad.detach().clone()
+            s_ref = s_logits.detach().clone().requires_grad_(True)
+            sl2 = s_ref[0, 2:-1].float()
+            s_lp2 = F.log_softmax(sl2, dim=-1)
+            r_lp2 = F.log_softmax(r_logits[0, 2:-1].float(), dim=-1)
+            ref_loss = F.cross_entropy(sl2, tg) + 0.3 * (s_lp2.exp() * (s_lp2 - r_lp2)).sum(dim=-1).mean()
+            ref_loss.backward()
+            self.assertTrue(torch.allclose(grad_chunked, s_ref.grad, atol=1e-5))
+
             # Verify compute_completion_logprobs matches full log_softmax gather
             m = _MockQwen4ForCondGen()
             apply_uploop(m, UpLoopConfig(loop_layers=[3], max_trained_r=3), helpers_provider=_mock_helpers)
@@ -426,6 +437,52 @@ if HAS_TORCH:
             full_lp = F.log_softmax(m(input_ids=ids).logits[0, 3:-1].float(), dim=-1)
             ref_lp = full_lp.gather(-1, ids[0, 4:].unsqueeze(-1)).squeeze(-1)
             self.assertTrue(torch.allclose(comp_lp, ref_lp, atol=1e-5))
+
+        def test_sm80_fp8_grouped_matmul_parity_single_and_chunked(self):
+            from src.uploop_qwen4 import _dequantize_fp8_blockwise, sm80_fp8_grouped_matmul
+
+            torch.manual_seed(2026)
+            num_experts, n_out, k_in = 8, 64, 64
+            block_size = (32, 32)
+            # Build block-quantized FP8 weights & scales (including sparse zero-token experts)
+            w_fp32 = torch.randn(num_experts, n_out, k_in) * 0.25
+            w_fp8 = w_fp32.to(torch.float8_e4m3fn)
+            scales = torch.rand(num_experts, n_out // 32, k_in // 32) * 0.5 + 0.25
+
+            # Tokens sorted by expert with experts 0, 2, 5, 7 having ZERO tokens!
+            counts = torch.tensor([0, 3, 0, 2, 4, 0, 1, 0], dtype=torch.int32)
+            offs = torch.cumsum(counts, dim=0, dtype=torch.int32)
+            x = torch.randn(int(counts.sum().item()), k_in, dtype=torch.bfloat16)
+
+            # Exact reference via dense per-expert dequant + F.linear
+            w_dense = _dequantize_fp8_blockwise(w_fp8, scales, block_size, torch.bfloat16)
+            ref_rows = []
+            start = 0
+            for e, end in enumerate(offs.tolist()):
+                if end > start:
+                    ref_rows.append(F.linear(x[start:end], w_dense[e]))
+                start = end
+            ref = torch.cat(ref_rows, dim=0)
+
+            # 1. Single-shot active-expert path (large budget)
+            out_single = sm80_fp8_grouped_matmul(
+                x, w_fp8, scales, offs, counts, block_size, budget_bytes=1024 * 1024
+            )
+            self.assertTrue(torch.allclose(out_single, ref, atol=1e-3, rtol=1e-3))
+
+            # 2. Multi-chunk path (tiny budget forcing 2 experts/chunk)
+            expert_bytes = w_fp8[0].numel() * x.element_size()
+            out_chunked = sm80_fp8_grouped_matmul(
+                x, w_fp8, scales, offs, counts, block_size, budget_bytes=expert_bytes * 2
+            )
+            self.assertTrue(torch.allclose(out_chunked, ref, atol=1e-3, rtol=1e-3))
+
+            # 3. Edge case: all zero counts
+            zero_counts = torch.zeros_like(counts)
+            out_zero = sm80_fp8_grouped_matmul(
+                x[:0], w_fp8, scales, zero_counts, zero_counts, block_size
+            )
+            self.assertEqual(tuple(out_zero.shape), (0, n_out))
 
         def test_layer_probe_end_to_end(self):
             from src.probe_layers import run_layer_probe

@@ -542,6 +542,236 @@ def reference_policy_context(model: nn.Module):
             yield
 
 
+_SM80_FP8_COMPAT_INSTALLED: bool = False
+
+
+def _dequantize_fp8_blockwise(
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    block_size: list[int] | tuple[int, int] | None,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """
+    Dequantize `(..., N, K)` FP8 weights with per-block (or per-tensor) `weight_scale_inv`
+    into `dtype` (e.g. `torch.bfloat16`). Pure PyTorch; works on any GPU (including A100 SM80) & CPU.
+    """
+    scale = weight_scale_inv.to(dtype)
+    w = weight.to(dtype)
+    if block_size is None:
+        return w.mul_(scale)
+    rows, cols = w.shape[-2:]
+    bm, bn = int(block_size[0]), int(block_size[1])
+    full, rem = divmod(cols, bn)
+    scale = scale.repeat_interleave(bm, dim=-2)[..., :rows, :]
+    w[..., : full * bn].unflatten(-1, (full, bn)).mul_(scale[..., :full, None])
+    if rem:
+        w[..., full * bn :].mul_(scale[..., full:])
+    return w
+
+
+def _grouped_mm_pure(
+    x_2d: torch.Tensor,
+    w_3d: torch.Tensor,
+    offs: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Pure PyTorch grouped matmul fallback (`x_2d @ w_3d[i]` per active group).
+    `x_2d`: `(S, K)`, `w_3d`: `(E, K, N)`, `offs`: `(E,)` int32 cumulative token offsets.
+    """
+    out = x_2d.new_zeros((x_2d.size(0), w_3d.size(2)))
+    start = 0
+    for i, end in enumerate(offs.tolist()):
+        if end > start:
+            torch.mm(x_2d[start:end], w_3d[i], out=out[start:end])
+        start = end
+    return out
+
+
+def sm80_fp8_grouped_matmul(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale_inv: torch.Tensor,
+    offsets: torch.Tensor,
+    tokens_per_expert: torch.Tensor,
+    block_size: list[int] | tuple[int, int] | None,
+    grouped_mm_fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    budget_bytes: int = 256 * 1024 * 1024,
+) -> torch.Tensor:
+    """
+    SM80-safe FP8-storage / BF16-compute grouped matmul for MoE experts (`FP8Experts`).
+
+    - Keeps all 256 experts stored in 1-byte `float8_e4m3fn` (~38.8 GB total VRAM for Qwen4-35B-A3B).
+    - Slices ONLY active experts (`tokens_per_expert > 0`), skipping ~75-90% of weights during decode!
+    - Dequantizes active experts in `<= budget_bytes` (default 256 MiB) transient chunks into `input.dtype`
+      and dispatches to native BF16 `grouped_mm` (or cuBLAS `torch.mm` fallback) on A100 Tensor Cores.
+    """
+    x = input.contiguous()
+    counts = tokens_per_expert.to(torch.int32)
+    active_ids = (counts > 0).nonzero(as_tuple=False).squeeze(-1)
+    n_active = int(active_ids.numel())
+    if n_active == 0:
+        return x.new_zeros((x.size(0), weight.size(1)))
+
+    use_mm = grouped_mm_fn
+    if use_mm is None or x.device.type != "cuda" or x.dtype != torch.bfloat16:
+        use_mm = _grouped_mm_pure
+
+    expert_bytes = max(1, int(weight[0].numel()) * x.element_size())
+    chunk = max(1, int(budget_bytes) // expert_bytes)
+
+    active_offs = torch.cumsum(counts.index_select(0, active_ids), dim=0, dtype=torch.int32)
+
+    if n_active <= chunk:
+        w = _dequantize_fp8_blockwise(
+            weight.index_select(0, active_ids),
+            weight_scale_inv.index_select(0, active_ids),
+            block_size,
+            x.dtype,
+        )
+        return use_mm(x, w.transpose(-2, -1), active_offs)
+
+    ends = active_offs.tolist()
+    output = x.new_zeros((x.size(0), weight.size(1)))
+    for start in range(0, n_active, chunk):
+        end = min(start + chunk, n_active)
+        lo = ends[start - 1] if start > 0 else 0
+        hi = ends[end - 1]
+        if lo == hi:
+            continue
+        ids_chunk = active_ids[start:end]
+        w = _dequantize_fp8_blockwise(
+            weight.index_select(0, ids_chunk),
+            weight_scale_inv.index_select(0, ids_chunk),
+            block_size,
+            x.dtype,
+        )
+        offs_chunk = active_offs[start:end] - lo
+        output[lo:hi] = use_mm(x[lo:hi], w.transpose(-2, -1), offs_chunk)
+        del w
+    return output
+
+
+def _needs_sm80_fp8_fallback() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability()
+    return (major < 8) or (major == 8 and minor < 9)
+
+
+def install_sm80_fp8_compat(budget_bytes: int = 256 * 1024 * 1024) -> bool:
+    """
+    Enable 1-byte FP8 weight storage (~38.8 GB VRAM instead of ~72 GB BF16 OOM!) with
+    chunked on-the-fly BF16 Tensor Core compute on pre-Ada CUDA GPUs (e.g. A100 80 GB SM80).
+
+    No-op on GPUs with native FP8 support (compute capability >= 8.9: L4/4090/H100/Blackwell).
+    Returns True if the SM80 compatibility layer was activated.
+    """
+    global _SM80_FP8_COMPAT_INSTALLED
+    if not _needs_sm80_fp8_fallback():
+        return False
+    if _SM80_FP8_COMPAT_INSTALLED:
+        return True
+
+    import transformers.integrations.finegrained_fp8 as fg_fp8
+    import transformers.integrations.moe as moe_mod
+    import transformers.quantizers.quantizer_finegrained_fp8 as q_fp8
+
+    major, minor = torch.cuda.get_device_capability()
+
+    # 1. Prevent FineGrainedFP8HfQuantizer from silently setting dequantize=True (which explodes 38.8 GB -> 72 GB!)
+    orig_validate_env = q_fp8.FineGrainedFP8HfQuantizer.validate_environment
+
+    def _validate_env_sm80(self, *args, **kwargs):
+        if getattr(self, "pre_quantized", False) and torch.cuda.is_available():
+            cc_maj, cc_min = torch.cuda.get_device_capability()
+            if (cc_maj < 8) or (cc_maj == 8 and cc_min < 9):
+                return
+        return orig_validate_env(self, *args, **kwargs)
+
+    q_fp8.FineGrainedFP8HfQuantizer.validate_environment = _validate_env_sm80
+
+    # 2. 1-ms CUDA self-test of transformers._grouped_mm on this exact PyTorch/SM80 build
+    #    (checks BOTH NT forward and NN backward shapes, including zero-token experts in offs!)
+    grouped_mm_ok = False
+    try:
+        dev = torch.device("cuda:0")
+        test_x = torch.randn(6, 256, device=dev, dtype=torch.bfloat16)
+        test_w = torch.randn(4, 128, 256, device=dev, dtype=torch.bfloat16) * 0.05
+        test_g = torch.randn(6, 128, device=dev, dtype=torch.bfloat16)
+        test_offs = torch.tensor([0, 2, 2, 6], device=dev, dtype=torch.int32)
+        fwd_fast = moe_mod._grouped_mm(test_x, test_w.transpose(-2, -1), offs=test_offs)
+        fwd_ref = _grouped_mm_pure(test_x, test_w.transpose(-2, -1), test_offs)
+        bwd_fast = moe_mod._grouped_mm(test_g, test_w, offs=test_offs)
+        bwd_ref = _grouped_mm_pure(test_g, test_w, test_offs)
+        if (
+            torch.isfinite(fwd_fast).all()
+            and torch.isfinite(bwd_fast).all()
+            and float((fwd_fast - fwd_ref).abs().max().item()) < 0.1
+            and float((bwd_fast - bwd_ref).abs().max().item()) < 0.1
+        ):
+            grouped_mm_ok = True
+    except Exception as exc:
+        print(f"[uploop-sm80] Native _grouped_mm self-test declined ({exc}); using cuBLAS torch.mm fallback.")
+
+    def _dispatch_grouped_mm(x_2d: torch.Tensor, w_3d: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+        if grouped_mm_ok and x_2d.device.type == "cuda" and w_3d.dtype == torch.bfloat16:
+            return moe_mod._grouped_mm(x_2d.to(w_3d.dtype), w_3d, offs=offs)
+        return _grouped_mm_pure(x_2d.to(w_3d.dtype), w_3d, offs)
+
+    # Always route FP8GroupedMatmulFunction.backward through our dtype/device-safe dispatcher
+    fg_fp8._grouped_mm = lambda inp, wt, offs: _dispatch_grouped_mm(inp, wt, offs)
+
+    # 3. Patch FP8 forward ops to chunked on-the-fly BF16 dequant + Tensor Core compute
+    def _sm80_fp8_linear(
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale_inv: torch.Tensor,
+        block_size: list[int] | None = None,
+        bias: torch.Tensor | None = None,
+        activation_scale: torch.Tensor | None = None,
+        allow_deepgemm: bool = True,
+    ) -> torch.Tensor:
+        w = _dequantize_fp8_blockwise(weight, weight_scale_inv, block_size, input.dtype)
+        return F.linear(input, w, bias)
+
+    def _sm80_fp8_grouped_matmul(
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scale_inv: torch.Tensor,
+        offsets: torch.Tensor,
+        tokens_per_expert: torch.Tensor,
+        block_size: list[int] | None,
+    ) -> torch.Tensor:
+        return sm80_fp8_grouped_matmul(
+            input=input,
+            weight=weight,
+            weight_scale_inv=weight_scale_inv,
+            offsets=offsets,
+            tokens_per_expert=tokens_per_expert,
+            block_size=block_size,
+            grouped_mm_fn=_dispatch_grouped_mm,
+            budget_bytes=budget_bytes,
+        )
+
+    fg_fp8.fp8_linear = _sm80_fp8_linear
+    fg_fp8.fp8_grouped_matmul = _sm80_fp8_grouped_matmul
+    fg_fp8.FP8GroupedMatmulFunction.dequant_budget_bytes = budget_bytes
+
+    # Route any non-grouped FP8 experts implementation safely to grouped_mm on SM80
+    for key in ("batched_mm", "deepgemm", "deepgemm_megamoe"):
+        if key in fg_fp8.ALL_FP8_EXPERTS_FUNCTIONS._global_mapping:
+            fg_fp8.ALL_FP8_EXPERTS_FUNCTIONS._global_mapping[key] = fg_fp8.fp8_grouped_mm_experts_forward
+
+    _SM80_FP8_COMPAT_INSTALLED = True
+    backend_str = "native BF16 _grouped_mm" if grouped_mm_ok else "cuBLAS BF16 torch.mm fallback"
+    print(
+        f"[uploop-sm80] Activated SM{major}{minor} FP8-storage + BF16-compute mode "
+        f"(backend={backend_str}, chunk_budget={budget_bytes // (1024 * 1024)} MiB) — "
+        "keeps 35B MoE in ~38.8 GB VRAM on 80 GB A100!"
+    )
+    return True
+
+
 def load_qwen4_fp8(
     model_id: str = "Qwen/Qwen4-35B-A3B-FP8",
     offload_visual_to_cpu: bool = False,
@@ -549,31 +779,55 @@ def load_qwen4_fp8(
     use_kernels: bool = False,
 ) -> tuple[nn.Module, Any]:
     """
-    Load Qwen4-35B-A3B-FP8 cleanly on 1x 80GB+ GPU (RTX PRO 6000 / H100 / A100).
+    Load Qwen4-35B-A3B-FP8 cleanly on 1x 80GB+ GPU (A100 80GB / H100 80GB / RTX PRO 6000 96GB).
 
     - Uses `attn_implementation="sdpa"` (upstream Qwen4 sets `_supports_flash_attn = False`).
+    - On A100 SM80 (`compute_capability < 8.9`), automatically installs `install_sm80_fp8_compat()`
+      so experts remain in 1-byte FP8 (~38.8 GB VRAM instead of exploding to ~72 GB BF16 OOM!)
+      with fast chunked active-expert BF16 Tensor Core compute.
     - Defaults `use_kernels=False` to avoid `kernels-community/fla` Triton version mismatches
-      while keeping `FineGrainedFP8` Triton kernels active for the 256 FP8 MoE experts.
+      while keeping `FineGrainedFP8` kernels active on SM89+ GPUs.
     - Upstream `_no_placement_params` keeps the 20.5B FP8 N-gram PLE table on CPU RAM (~21 GB)
-      automatically so the 35B MoE backbone occupies ~37 GB VRAM.
+      automatically so the 35B MoE backbone occupies ~38.8 GB VRAM.
     - Loads the official Qwen4 `tiktoken`-based tokenizer (`trust_remote_code=True`).
     """
     from transformers import AutoTokenizer, Qwen4MoeForConditionalGeneration
+
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    sm80_active = install_sm80_fp8_compat()
 
     tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
+    max_memory: dict[Any, str] | None = None
+    if torch.cuda.is_available():
+        total_gib = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        gpu_cap = max(16, int(total_gib - 8))
+        max_memory = {0: f"{gpu_cap}GiB", "cpu": "140GiB"}
+
     model = Qwen4MoeForConditionalGeneration.from_pretrained(
         model_id,
         device_map="auto",
+        max_memory=max_memory,
         dtype=torch.bfloat16,
         attn_implementation=attn_implementation,
         use_kernels=use_kernels,
     )
 
-    # Confirm PLE N-gram table stayed off GPU; move to CPU explicitly if somehow placed on CUDA
     text_model = get_text_model(model)
+
+    # On SM80 FP8-storage mode, force fast chunked active-expert `grouped_mm` dispatch
+    if sm80_active:
+        if hasattr(model, "set_experts_implementation"):
+            try:
+                model.set_experts_implementation("grouped_mm")
+            except Exception:
+                pass
+        model.config._experts_implementation = "grouped_mm"
+        text_model.config._experts_implementation = "grouped_mm"
+
+    # Confirm PLE N-gram table stayed off GPU; move to CPU explicitly if somehow placed on CUDA
     for idx, layer in enumerate(text_model.layers):
         ple = getattr(layer, "ple", None)
         if ple is not None:
@@ -582,7 +836,7 @@ def load_qwen4_fp8(
                 ngram_emb.to("cpu")
                 print(f"[load_qwen4_fp8] Moved layer {idx} PLE N-gram embedding to CPU RAM to save VRAM.")
 
-    # Offload unused vision encoder to CPU RAM to reclaim ~1 GB VRAM for text-only Track B
+    # Offload unused vision encoder to CPU RAM if explicitly requested
     if offload_visual_to_cpu and hasattr(model, "model") and hasattr(model.model, "visual"):
         model.model.visual.to("cpu")
         for p in model.model.visual.parameters():
@@ -592,7 +846,14 @@ def load_qwen4_fp8(
     if torch.cuda.is_available():
         alloc_gb = torch.cuda.memory_allocated() / 1e9
         resv_gb = torch.cuda.memory_reserved() / 1e9
-        print(f"[load_qwen4_fp8] Loaded {model_id} | CUDA allocated: {alloc_gb:.2f} GB, reserved: {resv_gb:.2f} GB")
+        exp0 = getattr(getattr(text_model.layers[0], "mlp", None), "experts", None)
+        exp_w = getattr(exp0, "gate_up_proj", None) if exp0 is not None else None
+        exp_dtype = str(exp_w.dtype) if exp_w is not None else "unknown"
+        exp_impl = getattr(text_model.config, "_experts_implementation", "default")
+        print(
+            f"[load_qwen4_fp8] Loaded {model_id} | experts={exp_dtype} ({exp_impl}) "
+            f"| CUDA allocated: {alloc_gb:.2f} GB, reserved: {resv_gb:.2f} GB"
+        )
 
     return model, tokenizer
 
