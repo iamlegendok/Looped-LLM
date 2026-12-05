@@ -1,0 +1,27 @@
+{
+  "loop_layers": [
+    3,
+    7,
+    11,
+    15,
+    19,
+    23,
+    27,
+    31,
+    35,
+    39
+  ],
+  "max_trained_r": 3,
+  "gate_type": "tanh_zero",
+  "gate_init_value": 0.0,
+  "gate_per_stream": true,
+  "loop_mlp": true,
+  "recompute_indexer_q": false,
+  "detach_prev_loops": false,
+  "checkpoint_loops": false,
+  "lora_r": 32,
+  "lora_alpha": 64,
+  "lora_dropout": 0.0,
+  "lora_include_hyper_connections": true,
+  "lora_include_shared_expert": true
+}

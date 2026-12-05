@@ -1,0 +1,11 @@
+{
+  "step": 100,
+  "tokens_seen": 211772,
+  "val_nll_R1": 0.91052,
+  "val_nll_R2": 0.7173,
+  "val_nll_R3": 0.69269,
+  "delta_R2_minus_R1": -0.19322,
+  "delta_R3_minus_R1": -0.21783,
+  "delta_R3_minus_R2": -0.02461,
+  "is_monotonic_R3_lt_R2_lt_R1": true
+}

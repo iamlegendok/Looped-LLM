@@ -74,21 +74,23 @@ def normalize_math_answer(ans: str | None) -> str:
     if ans is None:
         return ""
     s = ans.strip()
-    s = s.replace("\\$", "").replace("$", "").replace(",", "")
+    s = s.replace("\\$", "").replace("$", "")
+    # Strip leading variable assignment like "C = 4" or "x = 7"
+    s = re.sub(r"^[A-Za-z](?:_[A-Za-z0-9{}]+)?\s*=\s*", "", s)
     s = s.replace("\\left", "").replace("\\right", "")
     s = s.replace("\\text{", "").replace("\\mathrm{", "")
-    s = re.sub(r"\\!", "", s)
+    s = re.sub(r"\\[,;! ]", "", s)
     s = re.sub(r"\s+", "", s)
-    # Strip trailing period
+    # Strip thousands commas only when between digits (e.g. 1,024) — preserve list commas (e.g. 1,-2)
+    s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
     s = s.rstrip(".")
     return s
 
 
 def check_math_equivalence(pred_text: str, gold_answer: str) -> tuple[bool, str]:
-    """Check mathematical answer equivalence (boxed extraction + sympy fallback)."""
+    """Check mathematical answer equivalence (boxed extraction, multi-root set matching, sympy fallback)."""
     pred = extract_boxed(pred_text)
     if pred is None:
-        # Fallback: look for "Final Answer: X" or last numeric token
         m = re.findall(r"(?:final answer|answer)\s*(?:is|:)\s*([^\n.]+)", pred_text, flags=re.IGNORECASE)
         if m:
             pred = m[-1].strip()
@@ -103,16 +105,24 @@ def check_math_equivalence(pred_text: str, gold_answer: str) -> tuple[bool, str]
     if norm_p == norm_g:
         return True, pred
 
+    # Handle order-independent comma-separated root lists (e.g. "-2, 1" vs "1, -2")
+    if "," in norm_g and "," in norm_p and not (norm_g.startswith("(") or norm_g.startswith("[")):
+        p_parts = sorted(x.strip() for x in norm_p.split(",") if x.strip())
+        g_parts = sorted(x.strip() for x in norm_g.split(",") if x.strip())
+        if p_parts == g_parts:
+            return True, pred
+
     # Try exact symbolic equivalence via sympy if installed
     try:
         import sympy
         from sympy.parsing.latex import parse_latex
 
         def _parse(expr: str):
+            cleaned = re.sub(r"^[A-Za-z](?:_[A-Za-z0-9{}]+)?\s*=\s*", "", expr.strip())
             try:
-                return sympy.simplify(parse_latex(expr))
+                return sympy.simplify(parse_latex(cleaned))
             except Exception:
-                return sympy.simplify(expr)
+                return sympy.simplify(cleaned)
 
         ep = _parse(pred)
         eg = _parse(gold_answer)
@@ -171,11 +181,16 @@ def check_python_unit_tests(
 ) -> tuple[bool, str]:
     """Run unit tests in an isolated subprocess with hard wall-clock timeout."""
     code = extract_python_code(completion_text)
-    # If completion already defines the function, run standalone; else prepend prompt signature
+    # Always preserve imports & helper functions that precede `def {entry_point}` in prompt_code
+    # (e.g. `from typing import List`, `def is_palindrome(...)`) so model completions that omit
+    # repeated imports don't fail with spurious NameError!
+    preamble = ""
+    if prompt_code and f"def {entry_point}" in prompt_code:
+        preamble = prompt_code.split(f"def {entry_point}", 1)[0]
     if f"def {entry_point}" in code:
-        full_script = f"{code}\n\n{test_code}\n\ncheck({entry_point})\n"
+        full_script = f"from typing import *\n{preamble}\n{code}\n\n{test_code}\n\ncheck({entry_point})\n"
     else:
-        full_script = f"{prompt_code}\n{code}\n\n{test_code}\n\ncheck({entry_point})\n"
+        full_script = f"from typing import *\n{prompt_code}\n{code}\n\n{test_code}\n\ncheck({entry_point})\n"
 
     with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tmp:
         tmp.write(full_script)

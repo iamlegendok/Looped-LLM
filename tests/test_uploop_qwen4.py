@@ -43,6 +43,9 @@ class TestPurePythonLogic(unittest.TestCase):
         ok, pred = check_math_equivalence(r"The sum is \boxed{1,024}.", "1024")
         self.assertTrue(ok)
         self.assertEqual(pred, "1,024")
+        # Audited RunPod edge cases: leading variable assignment & order-independent multi-roots
+        self.assertTrue(check_math_equivalence(r"Thus \boxed{C = 4}.", "4")[0])
+        self.assertTrue(check_math_equivalence(r"Roots are \boxed{-2,\ 1}.", "1,-2")[0])
         ok2, _ = check_math_equivalence(r"Final answer is \boxed{7}", "8")
         self.assertFalse(ok2)
 
@@ -61,6 +64,11 @@ class TestPurePythonLogic(unittest.TestCase):
         test_code = "def check(candidate):\n    assert candidate(2, 3) == 5\n    assert candidate(-1, 1) == 0\n"
         self.assertTrue(check_python_unit_tests(good, "", test_code, "add")[0])
         self.assertFalse(check_python_unit_tests(bad, "", test_code, "add")[0])
+        # Audited RunPod HumanEval edge case: model omits `from typing import List` & helper fn from prompt_code
+        prompt_with_helper = "from typing import List\n\ndef helper(x: int) -> int:\n    return x * 2\n\ndef double_all(xs: List[int]) -> List[int]:\n"
+        completion_no_import = "```python\ndef double_all(xs: List[int]) -> List[int]:\n    return [helper(x) for x in xs]\n```"
+        test_helper = "def check(candidate):\n    assert candidate([1, 2, 3]) == [2, 4, 6]\n"
+        self.assertTrue(check_python_unit_tests(completion_no_import, prompt_with_helper, test_helper, "double_all")[0])
 
     def test_ship_gate_verdict(self):
         from src.eval_harness import evaluate_ship_gate

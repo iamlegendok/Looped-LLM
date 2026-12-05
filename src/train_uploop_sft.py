@@ -157,26 +157,31 @@ def load_stage1_dataset(
     num_val: int = 64,
     max_seq_len: int = 2048,
     seed: int = 2026,
+    mix_code_and_general: bool = True,
 ) -> tuple[list[dict[str, torch.Tensor]], list[dict[str, torch.Tensor]]]:
     """
-    Load and tokenize high-signal math/code/reasoning examples for Stage 1 warmup.
-    Falls back cleanly across multiple public HF reasoning datasets if one is unavailable.
+    Load and tokenize a balanced Math/CoT + Python Code + General Instruction dataset for Stage 1.
+    Mixing code & general instruction prevents OOD code drift (learned from our RunPod PoC!).
     """
     from datasets import load_dataset
 
-    candidates = [
+    target_total = num_train + num_val
+    math_quota = int(target_total * 0.55) if mix_code_and_general else target_total
+    code_quota = int(target_total * 0.25) if mix_code_and_general else 0
+    gen_quota = max(0, target_total - math_quota - code_quota)
+
+    raw_pairs: list[tuple[str, str]] = []
+
+    # 1) Math / Reasoning CoT
+    math_candidates = [
         (dataset_name, None, "train"),
         ("nvidia/OpenMathReasoning", None, "cot"),
         ("AI-MO/NuminaMath-CoT", None, "train"),
-        ("HuggingFaceH4/MATH-500", None, "test"),
     ]
-
-    raw_pairs: list[tuple[str, str]] = []
-    target_total = num_train + num_val
-
-    for ds_id, cfg_name, split in candidates:
+    math_pairs: list[tuple[str, str]] = []
+    for ds_id, cfg_name, split in math_candidates:
         try:
-            print(f"[train_sft] Trying dataset {ds_id} (split={split})...")
+            print(f"[train_sft] Loading math/CoT from {ds_id} (split={split})...")
             ds = load_dataset(ds_id, cfg_name, split=split, streaming=True)
             for row in ds:
                 if "conversations" in row and isinstance(row["conversations"], list) and len(row["conversations"]) >= 2:
@@ -186,19 +191,80 @@ def load_stage1_dataset(
                     u, a = str(row["problem"]), str(row["solution"])
                 elif "problem" in row and "generated_solution" in row:
                     u, a = str(row["problem"]), str(row["generated_solution"])
-                elif "question" in row and "answer" in row:
-                    u, a = str(row["question"]), str(row["answer"])
                 else:
                     continue
                 if u.strip() and a.strip():
-                    raw_pairs.append((u.strip(), a.strip()))
-                if len(raw_pairs) >= target_total * 2:
+                    math_pairs.append((u.strip(), a.strip()))
+                if len(math_pairs) >= math_quota * 2:
                     break
-            if len(raw_pairs) >= min(128, target_total):
-                print(f"[train_sft] Loaded {len(raw_pairs)} raw pairs from {ds_id}")
+            if len(math_pairs) >= min(64, math_quota):
+                print(f"  -> Loaded {len(math_pairs)} math/CoT pairs from {ds_id}")
                 break
         except Exception as exc:
             print(f"[train_sft] Skipping {ds_id}: {exc}")
+    raw_pairs.extend(math_pairs[: math_quota * 2])
+
+    # 2) Python Code (strictly disjoint from HumanEval!)
+    if code_quota > 0:
+        code_pairs: list[tuple[str, str]] = []
+        for ds_id, cfg_name, split in [
+            ("google-research-datasets/mbpp", "sanitized", "train"),
+            ("iamtarun/python_code_instructions_18k_alpaca", None, "train"),
+        ]:
+            if len(code_pairs) >= code_quota * 2:
+                break
+            try:
+                print(f"[train_sft] Loading Python code from {ds_id}...")
+                ds = load_dataset(ds_id, cfg_name, split=split, streaming=True)
+                for row in ds:
+                    if "code" in row and ("prompt" in row or "text" in row):
+                        u = f"{row.get('prompt') or row.get('text')}\n\nReturn clean Python code inside a ```python``` block."
+                        a = f"```python\n{row['code'].strip()}\n```"
+                    elif "instruction" in row and "output" in row:
+                        inp = f"\n{row['input']}" if row.get("input") else ""
+                        u = f"{row['instruction']}{inp}"
+                        a = str(row["output"])
+                    else:
+                        continue
+                    if u.strip() and a.strip():
+                        code_pairs.append((u.strip(), a.strip()))
+                    if len(code_pairs) >= code_quota * 2:
+                        break
+                print(f"  -> Accumulated {len(code_pairs)} Python code pairs")
+            except Exception as exc:
+                print(f"[train_sft] Skipping {ds_id}: {exc}")
+        raw_pairs.extend(code_pairs[: code_quota * 2])
+
+    # 3) General Instruction / Chat preservation
+    if gen_quota > 0:
+        gen_pairs: list[tuple[str, str]] = []
+        for ds_id, cfg_name, split in [
+            ("HuggingFaceH4/ultrachat_200k", None, "train_sft"),
+            ("tatsu-lab/alpaca", None, "train"),
+        ]:
+            if len(gen_pairs) >= gen_quota * 2:
+                break
+            try:
+                print(f"[train_sft] Loading general instruction from {ds_id}...")
+                ds = load_dataset(ds_id, cfg_name, split=split, streaming=True)
+                for row in ds:
+                    if "messages" in row and isinstance(row["messages"], list) and len(row["messages"]) >= 2:
+                        u = row["messages"][0].get("content", "")
+                        a = row["messages"][1].get("content", "")
+                    elif "instruction" in row and "output" in row:
+                        inp = f"\n{row['input']}" if row.get("input") else ""
+                        u = f"{row['instruction']}{inp}"
+                        a = str(row["output"])
+                    else:
+                        continue
+                    if u.strip() and a.strip():
+                        gen_pairs.append((u.strip(), a.strip()))
+                    if len(gen_pairs) >= gen_quota * 2:
+                        break
+                print(f"  -> Accumulated {len(gen_pairs)} general pairs")
+            except Exception as exc:
+                print(f"[train_sft] Skipping {ds_id}: {exc}")
+        raw_pairs.extend(gen_pairs[: gen_quota * 2])
 
     if not raw_pairs:
         raise RuntimeError("Could not load any Stage 1 dataset from HuggingFace.")

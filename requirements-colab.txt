@@ -1,6 +1,7 @@
 # Colab H100 80 GB dependencies for Track B (Qwen4-35B-A3B-FP8 Surgical UpLoop)
 # Qwen4-35B-A3B requires transformers >= 5.26.0.dev0 (main branch) + tiktoken for the native Qwen4 tokenizer.
 git+https://github.com/huggingface/transformers.git
+triton>=3.5.0
 tiktoken>=0.8.0
 xgrammar
 accelerate>=1.4.0

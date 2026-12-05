@@ -135,6 +135,7 @@ def evaluate_batched(
     max_new_tokens: int,
     batch_size: int,
     out_dir: Path,
+    use_reference_baseline: bool | None = None,
 ) -> dict[str, Any]:
     """Left-padded batched greedy evaluation with per-batch JSONL checkpointing."""
     model.eval()
@@ -152,7 +153,8 @@ def evaluate_batched(
                 completed[rec["item_id"]] = rec
 
     pending = [it for it in items if it.item_id not in completed]
-    ctx = reference_policy_context(model) if loop_r == 1 else loop_depth_context(model, loop_r)
+    is_ref = (loop_r == 1) if use_reference_baseline is None else bool(use_reference_baseline)
+    ctx = reference_policy_context(model) if is_ref else loop_depth_context(model, loop_r)
 
     t_run = time.time()
     with ctx:
