@@ -544,7 +544,7 @@ def reference_policy_context(model: nn.Module):
 
 def load_qwen4_fp8(
     model_id: str = "Qwen/Qwen4-35B-A3B-FP8",
-    offload_visual_to_cpu: bool = True,
+    offload_visual_to_cpu: bool = False,
     attn_implementation: str = "sdpa",
     use_kernels: bool = False,
 ) -> tuple[nn.Module, Any]:

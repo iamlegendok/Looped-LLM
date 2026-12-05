@@ -133,7 +133,7 @@ def main() -> None:
 
     # ---- Step 1: Load Model, FP8 Coherence Sanity Check, 0-ULP Parity & 1x KV Cache ----
     print("\n========== STEP 1: LOAD + COHERENCE + 0-ULP PARITY ==========")
-    model, tokenizer = load_qwen4_fp8(args.model_id, offload_visual_to_cpu=True)
+    model, tokenizer = load_qwen4_fp8(args.model_id, offload_visual_to_cpu=False)
     cfg = UpLoopConfig(loop_layers=list(DEFAULT_FULL_ATTENTION_LAYERS), max_trained_r=3)
     apply_uploop(model, cfg)
 
