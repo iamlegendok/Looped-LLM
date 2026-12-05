@@ -1,0 +1,453 @@
+"""
+Automated verification suite for Track B (Qwen4-35B-A3B Surgical UpLoop).
+
+Tests:
+  1. Pure-Python verifier accuracy (math boxed extraction, normalization, MCQ, sandboxed Python unit tests,
+     Ship Gate decision logic, LoRA target regex strictly excluding DeltaNet layers).
+  2. Full PyTorch synthetic Qwen4-MoE integration tests (exact 4-stream Hyper-Connections,
+     Gated DeltaNet refusal guard, QSA + 1x KV cache invariance, step-0 0-ULP parity at R=1/2/3,
+     non-zero gate train-vs-cached-decode 0-ULP parity, gradient flow into step-0 tanh gates,
+     chunked CE + KL loss, and lightweight checkpoint save/load roundtrip).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
+
+
+class TestPurePythonLogic(unittest.TestCase):
+    def test_math_verifier(self):
+        from src.eval_harness import check_math_equivalence, extract_boxed
+
+        self.assertEqual(extract_boxed(r"Therefore \boxed{\frac{3}{4}}."), r"\frac{3}{4}")
+        self.assertEqual(extract_boxed(r"First \boxed{1}, final \boxed{42}."), "42")
+        ok, pred = check_math_equivalence(r"The sum is \boxed{1,024}.", "1024")
+        self.assertTrue(ok)
+        self.assertEqual(pred, "1,024")
+        ok2, _ = check_math_equivalence(r"Final answer is \boxed{7}", "8")
+        self.assertFalse(ok2)
+
+    def test_mcq_verifier(self):
+        from src.eval_harness import check_mcq_answer
+
+        self.assertEqual(check_mcq_answer(r"Thus the correct choice is \boxed{C}.", "C"), (True, "C"))
+        self.assertEqual(check_mcq_answer("Final answer: (b)", "B"), (True, "B"))
+        self.assertEqual(check_mcq_answer("Final answer: A", "D"), (False, "A"))
+
+    def test_python_unit_test_verifier(self):
+        from src.eval_harness import check_python_unit_tests
+
+        good = "```python\ndef add(a, b):\n    return a + b\n```"
+        bad = "```python\ndef add(a, b):\n    return a - b\n```"
+        test_code = "def check(candidate):\n    assert candidate(2, 3) == 5\n    assert candidate(-1, 1) == 0\n"
+        self.assertTrue(check_python_unit_tests(good, "", test_code, "add")[0])
+        self.assertFalse(check_python_unit_tests(bad, "", test_code, "add")[0])
+
+    def test_ship_gate_verdict(self):
+        from src.eval_harness import evaluate_ship_gate
+
+        base = {"macro_avg_accuracy": 70.0}
+        pass_loops = {
+            1: {"macro_avg_accuracy": 69.8},  # -0.2% (within 0.5% tolerance)
+            2: {"macro_avg_accuracy": 71.5},
+            3: {"macro_avg_accuracy": 73.2},  # +3.2% gain
+        }
+        v_pass = evaluate_ship_gate(base, pass_loops)
+        self.assertTrue(v_pass["SHIP_GATE_PASSED"])
+
+        fail_tax = {
+            1: {"macro_avg_accuracy": 68.5},  # -1.5% one-loop tax -> FAIL
+            2: {"macro_avg_accuracy": 72.0},
+            3: {"macro_avg_accuracy": 74.0},
+        }
+        v_fail = evaluate_ship_gate(base, fail_tax)
+        self.assertFalse(v_fail["SHIP_GATE_PASSED"])
+        self.assertFalse(v_fail["no_one_loop_tax_passed"])
+
+    def test_lora_regex_never_matches_deltanet(self):
+        from src.uploop_qwen4 import DEFAULT_FULL_ATTENTION_LAYERS, UpLoopConfig, _build_lora_target_regex
+
+        cfg = UpLoopConfig(loop_layers=DEFAULT_FULL_ATTENTION_LAYERS)
+        pat = re.compile(_build_lora_target_regex(cfg.loop_layers, cfg))
+
+        # Must match full-attention layer 3 projections
+        self.assertIsNotNone(pat.match("model.language_model.layers.3.layer.self_attn.q_proj"))
+        self.assertIsNotNone(pat.match("model.language_model.layers.39.layer.attn_hyper_connection.input_mix_weight_up"))
+        self.assertIsNotNone(pat.match("model.language_model.layers.15.layer.mlp.shared_expert.gate_proj"))
+
+        # Must NEVER match DeltaNet layers (0, 1, 2, 4, ...) or FP8 routed experts
+        self.assertIsNone(pat.match("model.language_model.layers.0.linear_attn.in_proj_qkv"))
+        self.assertIsNone(pat.match("model.language_model.layers.1.self_attn.q_proj"))
+        self.assertIsNone(pat.match("model.language_model.layers.3.layer.mlp.experts.0.gate_proj"))
+
+    def test_notebooks_valid_json(self):
+        nb_dir = ROOT / "notebooks"
+        nbs = sorted(nb_dir.glob("*.ipynb"))
+        self.assertEqual(len(nbs), 4)
+        for nb_path in nbs:
+            data = json.loads(nb_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["nbformat"], 4)
+            self.assertGreaterEqual(len(data["cells"]), 4)
+            # Compile every code cell (ignoring IPython `!` shell magics) to catch syntax errors
+            for cell in data["cells"]:
+                if cell["cell_type"] == "code":
+                    src = "".join(line for line in cell["source"] if not line.lstrip().startswith("!"))
+                    compile(src, str(nb_path), "exec")
+
+
+if HAS_TORCH:
+    # -----------------------------------------------------------------------
+    # Minimal exact-contract mock of Qwen4MoeTextDecoderLayer + 4-stream HC + QSA Cache
+    # -----------------------------------------------------------------------
+
+    def _mock_rotate_half(x):
+        return torch.cat((-x[..., x.shape[-1] // 2 :], x[..., : x.shape[-1] // 2]), dim=-1)
+
+    def _mock_apply_rope(q, k=None, cos=None, sin=None, unsqueeze_dim=1):
+        cos = cos.unsqueeze(unsqueeze_dim)
+        sin = sin.unsqueeze(unsqueeze_dim)
+        rd = cos.shape[-1]
+        qr = torch.cat([(q[..., :rd] * cos) + (_mock_rotate_half(q[..., :rd]) * sin), q[..., rd:]], dim=-1)
+        if k is not None:
+            kr = torch.cat([(k[..., :rd] * cos) + (_mock_rotate_half(k[..., :rd]) * sin), k[..., rd:]], dim=-1)
+            return qr, kr
+        return qr
+
+    def _mock_eager_attn(module, q, k, v, attention_mask, scaling, dropout=0.0, **kwargs):
+        rep = module.num_key_value_groups
+        k = k[:, :, None, :, :].expand(k.shape[0], k.shape[1], rep, k.shape[2], k.shape[3]).reshape(k.shape[0], -1, k.shape[2], k.shape[3])
+        v = v[:, :, None, :, :].expand(v.shape[0], v.shape[1], rep, v.shape[2], v.shape[3]).reshape(v.shape[0], -1, v.shape[2], v.shape[3])
+        w = torch.matmul(q, k.transpose(2, 3)) * scaling
+        if attention_mask is not None:
+            w = w + attention_mask
+        w = F.softmax(w, dim=-1, dtype=torch.float32).to(q.dtype)
+        out = torch.matmul(w, v).transpose(1, 2).contiguous()
+        return out, w
+
+    def _mock_build_mask(config, topk_indices, query_states, kv_length):
+        q_len = query_states.shape[-2]
+        # Causal mask for last q_len queries over kv_length keys
+        past = kv_length - q_len
+        q_pos = torch.arange(past, kv_length, device=query_states.device)[:, None]
+        k_pos = torch.arange(kv_length, device=query_states.device)[None, :]
+        causal = k_pos > q_pos
+        mask = torch.zeros((1, 1, q_len, kv_length), dtype=query_states.dtype, device=query_states.device)
+        mask.masked_fill_(causal[None, None, :, :], float("-inf"))
+        return mask
+
+    class _MockCache:
+        def __init__(self, num_layers: int):
+            self.k: list[torch.Tensor | None] = [None] * num_layers
+            self.v: list[torch.Tensor | None] = [None] * num_layers
+            self.update_calls: dict[int, int] = {}
+
+        def update(self, k, v, layer_idx, kwargs=None):
+            self.update_calls[layer_idx] = self.update_calls.get(layer_idx, 0) + 1
+            if self.k[layer_idx] is None:
+                self.k[layer_idx] = k
+                self.v[layer_idx] = v
+            else:
+                self.k[layer_idx] = torch.cat([self.k[layer_idx], k], dim=-2)
+                self.v[layer_idx] = torch.cat([self.v[layer_idx], v], dim=-2)
+            return self.k[layer_idx], self.v[layer_idx]
+
+        def get_seq_length(self, layer_idx: int = 3) -> int:
+            for t in self.k:
+                if t is not None:
+                    return int(t.shape[-2])
+            return 0
+
+    class _MockGatedResidual(nn.Module):
+        def __init__(self, hc_count: int, d: int, lowrank: int, use_combine: bool = True):
+            super().__init__()
+            self.hc_count = hc_count
+            self.hidden_size = d
+            self.hc_norm = nn.LayerNorm(hc_count * d)
+            self.input_mix_weight_down = nn.Linear(hc_count * d, lowrank, bias=False)
+            self.input_mix_weight_up = nn.Linear(lowrank, hc_count * d, bias=False)
+            self.block_inject_weight = nn.Linear(hc_count * d, hc_count, bias=False) if use_combine else None
+
+        def forward(self, hyper_input):
+            h = self.hc_norm(hyper_input)
+            w = torch.sigmoid(self.input_mix_weight_up(F.silu(self.input_mix_weight_down(h) / self.hc_count)))
+            w = w.unflatten(-1, (self.hc_count, self.hidden_size))
+            mixed = (w * h.unflatten(-1, (self.hc_count, self.hidden_size))).mean(dim=-2)
+            if self.block_inject_weight is None:
+                return mixed
+            inj = 2 * torch.sigmoid(self.block_inject_weight(h) / self.hc_count)
+            return mixed, hyper_input, inj
+
+    class _MockIndexer(nn.Module):
+        def __init__(self, d: int):
+            super().__init__()
+            self.index_n_heads = 2
+            self.index_kv_heads = 1
+            self.index_head_dim = 8
+            self.token_budget = 64
+            self.compress_ratio = 4
+            self.index_qk_proj = nn.Linear(d, 24, bias=False)
+            self.q_layernorm = nn.LayerNorm(8)
+            self.k_layernorm = nn.LayerNorm(8)
+
+        def forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
+            return torch.zeros((hidden_states.shape[0], hidden_states.shape[1], 1), dtype=torch.long, device=hidden_states.device)
+
+    class _MockAttention(nn.Module):
+        def __init__(self, d: int, layer_idx: int):
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.head_dim = 8
+            self.num_key_value_groups = 2
+            self.scaling = self.head_dim**-0.5
+            self.attention_dropout = 0.0
+            self.config = SimpleNamespace(_attn_implementation="eager")
+            self.q_proj = nn.Linear(d, 4 * self.head_dim * 2, bias=False)
+            self.k_proj = nn.Linear(d, 2 * self.head_dim, bias=False)
+            self.v_proj = nn.Linear(d, 2 * self.head_dim, bias=False)
+            self.o_proj = nn.Linear(4 * self.head_dim, d, bias=False)
+            self.q_norm = nn.LayerNorm(self.head_dim)
+            self.k_norm = nn.LayerNorm(self.head_dim)
+            self.indexer = _MockIndexer(d)
+
+        def forward(self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs):
+            inp_shape = hidden_states.shape[:-1]
+            h_shape = (*inp_shape, -1, self.head_dim)
+            q, gate = torch.chunk(self.q_proj(hidden_states).view(*inp_shape, -1, self.head_dim * 2), 2, dim=-1)
+            gate = gate.reshape(*inp_shape, -1)
+            q = self.q_norm(q.view(h_shape)).transpose(1, 2)
+            k = self.k_norm(self.k_proj(hidden_states).view(h_shape)).transpose(1, 2)
+            v = self.v_proj(hidden_states).view(h_shape).transpose(1, 2)
+            cos, sin = position_embeddings
+            q, k = _mock_apply_rope(q, k, cos, sin)
+            if cache is not None:
+                k, v = cache.update(k, v, self.layer_idx)
+            mask = _mock_build_mask(self.config, None, q, k.shape[-2])
+            out, _ = _mock_eager_attn(self, q, k, v, mask, self.scaling)
+            out = out.reshape(*inp_shape, -1).contiguous() * torch.sigmoid(gate)
+            return self.o_proj(out), None
+
+    class _MockDecoderLayer(nn.Module):
+        def __init__(self, layer_type: str, layer_idx: int, d: int = 32, hc: int = 4):
+            super().__init__()
+            self.layer_type = layer_type
+            self.layer_idx = layer_idx
+            self.ple = None
+            self.attn_hyper_connection = _MockGatedResidual(hc, d, 16)
+            self.mlp_hyper_connection = _MockGatedResidual(hc, d, 16)
+            if layer_type == "full_attention":
+                self.self_attn = _MockAttention(d, layer_idx)
+            else:
+                self.linear_attn = nn.Linear(d, d, bias=False)
+            self.mlp = nn.Sequential(nn.Linear(d, d * 2, bias=False), nn.SiLU(), nn.Linear(d * 2, d, bias=False))
+
+        def forward(self, hidden_states, position_embeddings, attention_mask=None, conv_mask=None, cache=None, ple_input_ids=None, **kwargs):
+            h, hyper_in, inj_w = self.attn_hyper_connection(hidden_states)
+            if self.layer_type == "linear_attention":
+                h = self.linear_attn(h)
+            else:
+                h, _ = self.self_attn(h, position_embeddings, attention_mask=attention_mask, cache=cache, **kwargs)
+            hidden_states = hyper_in + (h.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)
+            h, hyper_in, inj_w = self.mlp_hyper_connection(hidden_states)
+            h = self.mlp(h)
+            hidden_states = hyper_in + (h.unsqueeze(-2) * inj_w.unsqueeze(-1)).flatten(-2)
+            return hidden_states
+
+    class _MockQwen4Model(nn.Module):
+        def __init__(self, vocab: int = 128, d: int = 32, hc: int = 4):
+            super().__init__()
+            self.config = SimpleNamespace(hc_count=hc, hidden_size=d, num_hidden_layers=4)
+            self.embed_tokens = nn.Embedding(vocab, d)
+            self.layers = nn.ModuleList([
+                _MockDecoderLayer("linear_attention", 0, d, hc),
+                _MockDecoderLayer("linear_attention", 1, d, hc),
+                _MockDecoderLayer("linear_attention", 2, d, hc),
+                _MockDecoderLayer("full_attention", 3, d, hc),
+            ])
+            self.hyper_connection_mixer = _MockGatedResidual(hc, d, 16, use_combine=False)
+
+        def forward(self, input_ids, cache=None, use_cache=False, **kwargs):
+            if use_cache and cache is None:
+                cache = _MockCache(len(self.layers))
+            past = cache.get_seq_length() if cache is not None else 0
+            B, T = input_ids.shape
+            pos = torch.arange(past, past + T, device=input_ids.device, dtype=torch.float32)[None, :, None]
+            freqs = pos / (10000.0 ** (torch.arange(0, 4, 2, device=input_ids.device, dtype=torch.float32) / 4.0))
+            cos = torch.cat([freqs.cos(), freqs.cos()], dim=-1).expand(B, -1, -1)
+            sin = torch.cat([freqs.sin(), freqs.sin()], dim=-1).expand(B, -1, -1)
+            h = self.embed_tokens(input_ids).repeat(1, 1, self.config.hc_count)
+            for lyr in self.layers:
+                h = lyr(h, position_embeddings=(cos, sin), cache=cache)
+            h = self.hyper_connection_mixer(h)
+            return SimpleNamespace(last_hidden_state=h, cache=cache)
+
+    class _MockQwen4ForCondGen(nn.Module):
+        def __init__(self, vocab: int = 128, d: int = 32, hc: int = 4):
+            super().__init__()
+            self.model = SimpleNamespace(language_model=_MockQwen4Model(vocab, d, hc))
+            # Register language_model as real submodule
+            self.language_model = self.model.language_model
+            self.lm_head = nn.Linear(d, vocab, bias=False)
+
+        def forward(self, input_ids, attention_mask=None, cache=None, use_cache=False, **kwargs):
+            out = self.language_model(input_ids, cache=cache, use_cache=use_cache)
+            return SimpleNamespace(logits=self.lm_head(out.last_hidden_state), cache=out.cache)
+
+    class _MockTokenizer:
+        def __call__(self, text, return_tensors="pt"):
+            ids = torch.tensor([[1, 5, 9, 13, 17, 21, 25, 29]], dtype=torch.long)
+            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
+    def _mock_helpers():
+        all_attn = SimpleNamespace(get_interface=lambda impl, default: default)
+        return (all_attn, _mock_apply_rope, _mock_build_mask, _mock_eager_attn, None, None)
+
+    class TestUpLoopPyTorchInvariants(unittest.TestCase):
+        def test_refuses_deltanet_layer(self):
+            from src.uploop_qwen4 import UpLoopConfig, apply_uploop
+
+            m = _MockQwen4ForCondGen()
+            with self.assertRaises(ValueError):
+                apply_uploop(m, UpLoopConfig(loop_layers=[0]), helpers_provider=_mock_helpers)
+
+        def test_step0_0ulp_and_1x_kv_cache_parity(self):
+            from src.uploop_qwen4 import UpLoopConfig, apply_uploop, verify_step0_parity
+
+            torch.manual_seed(0)
+            m = _MockQwen4ForCondGen()
+            apply_uploop(m, UpLoopConfig(loop_layers=[3], max_trained_r=3), helpers_provider=_mock_helpers)
+            report = verify_step0_parity(m, _MockTokenizer(), test_nonzero_cache_parity=True)
+            self.assertTrue(report["step0_parity_passed"], f"Parity report failed: {report}")
+            self.assertTrue(report["kv_cache_is_strict_1x"], f"KV cache 1x failed: {report}")
+            self.assertLess(report["nonzero_gate_R3_cache_vs_uncached_max_abs_diff"], 1e-5)
+
+        def test_step0_gate_gradient_flow_and_checkpoint_roundtrip(self):
+            from src.train_uploop_sft import chunked_ce_and_kl
+            from src.uploop_qwen4 import (
+                UpLoopConfig,
+                apply_uploop,
+                get_looped_layers,
+                load_uploop_checkpoint,
+                loop_depth_context,
+                save_uploop_checkpoint,
+            )
+
+            torch.manual_seed(7)
+            m = _MockQwen4ForCondGen()
+            apply_uploop(m, UpLoopConfig(loop_layers=[3], max_trained_r=3), helpers_provider=_mock_helpers)
+            ids = torch.tensor([[1, 4, 8, 12, 16, 20]], dtype=torch.long)
+            labels = ids.clone()
+            labels[:, :2] = -100
+
+            with loop_depth_context(m, 3):
+                logits = m(input_ids=ids, use_cache=False).logits
+                loss, ce_v, _ = chunked_ce_and_kl(logits, labels, chunk_size=2)
+                loss.backward()
+
+            lyr = get_looped_layers(m)[0]
+            # Because tanh'(0) == 1.0, both r=2 and r=3 gates MUST receive non-zero gradients on step 1!
+            for idx, p in enumerate(list(lyr.uploop_gate_attn) + list(lyr.uploop_gate_mlp)):
+                self.assertIsNotNone(p.grad, f"Gate {idx} missing gradient!")
+                self.assertGreater(float(p.grad.abs().sum().item()), 0.0, f"Gate {idx} received zero gradient!")
+
+            # Test checkpoint save/load roundtrip
+            with torch.no_grad():
+                lyr.uploop_gate_attn[0].fill_(0.33)
+                lyr.uploop_gate_mlp[1].fill_(-0.27)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                save_uploop_checkpoint(m, tmp, extra_state={"step": 42})
+                with torch.no_grad():
+                    lyr.uploop_gate_attn[0].zero_()
+                    lyr.uploop_gate_mlp[1].zero_()
+                meta = load_uploop_checkpoint(m, tmp)
+                self.assertEqual(meta["step"], 42)
+                self.assertTrue(torch.allclose(lyr.uploop_gate_attn[0], torch.full_like(lyr.uploop_gate_attn[0], 0.33)))
+                self.assertTrue(torch.allclose(lyr.uploop_gate_mlp[1], torch.full_like(lyr.uploop_gate_mlp[1], -0.27)))
+
+        def test_chunked_losses_and_logprobs_match_exact_full(self):
+            from src.train_uploop_grpo import chunked_reverse_kl_only, compute_completion_logprobs
+            from src.train_uploop_sft import chunked_ce_and_kl
+            from src.uploop_qwen4 import UpLoopConfig, apply_uploop
+
+            torch.manual_seed(123)
+            s_logits = torch.randn(1, 10, 64, requires_grad=True)
+            r_logits = torch.randn(1, 10, 64)
+            labels = torch.tensor([[-100, -100, -100, 3, 7, 11, 15, 19, 23, 27]], dtype=torch.long)
+
+            loss_c, ce_c, kl_c = chunked_ce_and_kl(s_logits, labels, ref_logits=r_logits, kl_beta=0.3, chunk_size=2)
+            kl_only = chunked_reverse_kl_only(s_logits, r_logits, labels, chunk_size=2)
+
+            # Reference unchunked calculation
+            sl = s_logits[0, 2:-1].float()
+            rl = r_logits[0, 2:-1].float()
+            tg = labels[0, 3:]
+            exact_ce = float(F.cross_entropy(sl, tg).item())
+            s_lp = F.log_softmax(sl, dim=-1)
+            r_lp = F.log_softmax(rl, dim=-1)
+            exact_kl = float((s_lp.exp() * (s_lp - r_lp)).sum(dim=-1).mean().item())
+
+            self.assertAlmostEqual(ce_c, exact_ce, places=5)
+            self.assertAlmostEqual(kl_c, exact_kl, places=5)
+            self.assertAlmostEqual(float(kl_only.item()), exact_kl, places=5)
+            self.assertAlmostEqual(float(loss_c.item()), exact_ce + 0.3 * exact_kl, places=5)
+
+            # Verify compute_completion_logprobs matches full log_softmax gather
+            m = _MockQwen4ForCondGen()
+            apply_uploop(m, UpLoopConfig(loop_layers=[3], max_trained_r=3), helpers_provider=_mock_helpers)
+            ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long)
+            comp_lp = compute_completion_logprobs(m, ids, prompt_len=4, chunk_size=2)
+            full_lp = F.log_softmax(m(input_ids=ids).logits[0, 3:-1].float(), dim=-1)
+            ref_lp = full_lp.gather(-1, ids[0, 4:].unsqueeze(-1)).squeeze(-1)
+            self.assertTrue(torch.allclose(comp_lp, ref_lp, atol=1e-5))
+
+        def test_layer_probe_end_to_end(self):
+            from src.probe_layers import run_layer_probe
+            from src.uploop_qwen4 import UpLoopConfig, apply_uploop
+
+            torch.manual_seed(99)
+            m = _MockQwen4ForCondGen()
+            apply_uploop(m, UpLoopConfig(loop_layers=[3], max_trained_r=2), helpers_provider=_mock_helpers)
+
+            class _LongMockTok:
+                def __call__(self, text, return_tensors="pt", truncation=True, max_length=512):
+                    ids = torch.arange(1, 25, dtype=torch.long).unsqueeze(0)
+                    return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out_json = Path(tmp) / "probe.json"
+                rep = run_layer_probe(
+                    m,
+                    _LongMockTok(),
+                    candidate_layers=[3],
+                    num_samples=2,
+                    max_seq_len=32,
+                    use_hf_datasets=False,
+                    output_path=out_json,
+                )
+                self.assertTrue(out_json.exists())
+                self.assertEqual(len(rep["layers"]), 1)
+                self.assertEqual(rep["layers"][0]["layer_idx"], 3)
+                self.assertIn("alpha_0.25", rep["layers"][0]["zero_shot_2loop"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
