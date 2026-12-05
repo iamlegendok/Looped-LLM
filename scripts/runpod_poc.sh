@@ -3,6 +3,7 @@ set -euo pipefail
 
 # One-command RunPod Track B Proof-of-Concept (~100 min, ~$4.65 on RTX PRO 6000 WK 96GB)
 export HF_HOME="/workspace/hf_cache"
+export HF_XET_HIGH_PERFORMANCE=1
 export TRANSFORMERS_DISABLE_DEEPGEMM_LINEAR=1
 export TOKENIZERS_PARALLELISM=false
 
