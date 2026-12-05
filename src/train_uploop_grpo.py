@@ -230,8 +230,9 @@ def run_grpo_training(
     lora_lr: float = 2e-5,
     kl_beta: float = 0.04,
     clip_eps: float = 0.2,
+    mu_epochs: int = 2,
     r1_anchor_every: int = 4,
-    save_every: int = 25,
+    save_every: int = 10,
     detach_prev_loops: bool = False,
     seed: int = 2026,
 ) -> None:
@@ -335,49 +336,56 @@ def run_grpo_training(
                 with reference_policy_context(model):
                     ref_lps.append(compute_completion_logprobs(model, seq, prompt_len).detach())
 
-        # ---- 3. Clipped GRPO Policy + Unbiased k3 KL Backward Pass ----
+        # ---- 3. Clipped GRPO Policy + Unbiased k3 KL Backward Pass (mu_epochs clipped updates!) ----
         model.train()
-        optimizer.zero_grad(set_to_none=True)
         step_pg_loss = 0.0
         step_kl_val = 0.0
-
-        for seq, adv, old_lp, ref_lp in zip(rollout_seqs, advantages.tolist(), old_lps, ref_lps):
-            with loop_depth_context(model, train_r):
-                cur_lp = compute_completion_logprobs(model, seq, prompt_len)
-                log_ratio = (cur_lp - old_lp).clamp(-10.0, 10.0)
-                ratio = log_ratio.exp()
-                surr1 = ratio * adv
-                surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv
-                pg_loss = -torch.minimum(surr1, surr2).mean()
-
-                # Schulman unbiased k3 KL estimator >= 0
-                log_r_ref = (ref_lp - cur_lp).clamp(-10.0, 10.0)
-                kl_k3 = (log_r_ref.exp() - log_r_ref - 1.0).mean()
-
-                loss = (pg_loss + kl_beta * kl_k3) / len(rollout_seqs)
-                loss.backward()
-
-            step_pg_loss += float(pg_loss.detach().item()) / len(rollout_seqs)
-            step_kl_val += float(kl_k3.detach().item()) / len(rollout_seqs)
-
-        # ---- 4. Periodic R=1 Zero-Tax KL Anchor Step (guarantees R=1 stays locked to Qwen4!) ----
         r1_kl_val = 0.0
-        if (step % r1_anchor_every == 0) and hasattr(model, "peft_config"):
-            anchor_seq = rollout_seqs[0]
-            anchor_ref = ref_lps[0]
-            with loop_depth_context(model, 1):
-                cur_r1_lp = compute_completion_logprobs(model, anchor_seq, prompt_len)
-                log_r1 = (anchor_ref - cur_r1_lp).clamp(-10.0, 10.0)
-                r1_kl = (log_r1.exp() - log_r1 - 1.0).mean()
-                (0.25 * r1_kl).backward()
-                r1_kl_val = float(r1_kl.detach().item())
+        grad_norm = 0.0
 
-        grad_norm = float(
-            torch.nn.utils.clip_grad_norm_(
-                [p for p in model.parameters() if p.requires_grad], max_norm=1.0
-            ).item()
-        )
-        optimizer.step()
+        for mu_idx in range(max(1, int(mu_epochs))):
+            optimizer.zero_grad(set_to_none=True)
+            ep_pg_loss = 0.0
+            ep_kl_val = 0.0
+
+            for seq, adv, old_lp, ref_lp in zip(rollout_seqs, advantages.tolist(), old_lps, ref_lps):
+                with loop_depth_context(model, train_r):
+                    cur_lp = compute_completion_logprobs(model, seq, prompt_len)
+                    log_ratio = (cur_lp - old_lp).clamp(-10.0, 10.0)
+                    ratio = log_ratio.exp()
+                    surr1 = ratio * adv
+                    surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv
+                    pg_loss = -torch.minimum(surr1, surr2).mean()
+
+                    # Schulman unbiased k3 KL estimator >= 0
+                    log_r_ref = (ref_lp - cur_lp).clamp(-10.0, 10.0)
+                    kl_k3 = (log_r_ref.exp() - log_r_ref - 1.0).mean()
+
+                    loss = (pg_loss + kl_beta * kl_k3) / len(rollout_seqs)
+                    loss.backward()
+
+                ep_pg_loss += float(pg_loss.detach().item()) / len(rollout_seqs)
+                ep_kl_val += float(kl_k3.detach().item()) / len(rollout_seqs)
+
+            # ---- 4. Periodic R=1 Zero-Tax KL Anchor Step (guarantees R=1 stays locked to Qwen4!) ----
+            if (mu_idx == max(1, int(mu_epochs)) - 1) and (step % r1_anchor_every == 0) and hasattr(model, "peft_config"):
+                anchor_seq = rollout_seqs[0]
+                anchor_ref = ref_lps[0]
+                with loop_depth_context(model, 1):
+                    cur_r1_lp = compute_completion_logprobs(model, anchor_seq, prompt_len)
+                    log_r1 = (anchor_ref - cur_r1_lp).clamp(-10.0, 10.0)
+                    r1_kl = (log_r1.exp() - log_r1 - 1.0).mean()
+                    (0.25 * r1_kl).backward()
+                    r1_kl_val = float(r1_kl.detach().item())
+
+            grad_norm = float(
+                torch.nn.utils.clip_grad_norm_(
+                    [p for p in model.parameters() if p.requires_grad], max_norm=1.0
+                ).item()
+            )
+            optimizer.step()
+            step_pg_loss = ep_pg_loss
+            step_kl_val = ep_kl_val
 
         gstats = get_gate_stats(model)
         rec = {
@@ -398,7 +406,7 @@ def run_grpo_training(
             fh.write(json.dumps(rec) + "\n")
         print(
             f"[grpo {step:4d}/{total_steps}] R={train_r} {item.domain:4s} rew={rew_mean:.2f} "
-            f"pg={step_pg_loss:+.4f} kl={step_kl_val:.4f} r1kl={r1_kl_val:.4f} "
+            f"pg={step_pg_loss:+.4f} kl={step_kl_val:.4f} r1kl={r1_kl_val:.4f} gnorm={grad_norm:.3f} "
             f"| gate|a|={gstats['global_attn_abs_mean']:.4f} |m|={gstats['global_mlp_abs_mean']:.4f}"
         )
 

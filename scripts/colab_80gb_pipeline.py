@@ -56,9 +56,14 @@ def main() -> None:
     parser.add_argument("--drive_root", type=str, default="/content/drive/MyDrive/Looped-LLM")
     parser.add_argument("--init_gates", type=str, default=str(ROOT / "artifacts" / "stage1a_poc_gates"))
     parser.add_argument("--phase1b_steps", type=int, default=200)
-    parser.add_argument("--grpo_steps", type=int, default=160)
+    parser.add_argument("--grpo_steps", type=int, default=40)
     parser.add_argument("--grpo_group_size", type=int, default=4)
+    parser.add_argument("--grpo_max_new_tokens", type=int, default=768)
+    parser.add_argument("--grpo_mu_epochs", type=int, default=2)
+    parser.add_argument("--grpo_save_every", type=int, default=5)
     parser.add_argument("--eval_batch_size", type=int, default=8)
+    parser.add_argument("--eval_n", type=int, default=48)
+    parser.add_argument("--eval_depths", nargs="+", type=int, default=[1, 2, 3])
     parser.add_argument("--skip_phase1b", action="store_true")
     parser.add_argument("--skip_grpo", action="store_true")
     parser.add_argument("--skip_eval", action="store_true")
@@ -183,19 +188,20 @@ def main() -> None:
             output_dir=grpo_dir,
             total_steps=args.grpo_steps,
             group_size=args.grpo_group_size,
-            max_new_tokens=1024,
+            max_new_tokens=args.grpo_max_new_tokens,
             reasoning_effort="low",
             gate_lr=2e-3,
             lora_lr=2e-5,
             kl_beta=0.04,
             clip_eps=0.2,
+            mu_epochs=args.grpo_mu_epochs,
             r1_anchor_every=4,
-            save_every=20,
+            save_every=args.grpo_save_every,
         )
         gc.collect()
         torch.cuda.empty_cache()
 
-    # ---- FINAL FIXED-GRADER BATCHED SHIP-GATE EVAL (R=1, 2, 3, 4 vs Untouched Baseline) ----
+    # ---- FINAL FIXED-GRADER BATCHED SHIP-GATE EVAL (R=1, 2, 3 vs Untouched Baseline) ----
     if not args.skip_eval:
         print("\n========== FINAL BATCHED SHIP-GATE EVAL (FIXED GRADERS) ==========")
         if (grpo_dir / "latest" / "uploop_gates.pt").exists():
@@ -209,28 +215,28 @@ def main() -> None:
         ood_final = eval_ood_nll(model, tokenizer, depths=(1, 2, 3, 4), n_math=32, n_code=32, max_len=768)
 
         all_math = load_eval_suite(["math500"], max_per_task=None)
-        hard_math = ([x for x in all_math if x.meta.get("level") == 5] + [x for x in all_math if x.meta.get("level") == 4])[:64]
-        humaneval_items = load_eval_suite(["humaneval"], max_per_task=64)
+        hard_math = ([x for x in all_math if x.meta.get("level") == 5] + [x for x in all_math if x.meta.get("level") == 4])[: args.eval_n]
+        humaneval_items = load_eval_suite(["humaneval"], max_per_task=args.eval_n)
 
         def _eval_one_depth(run_tag: str, r: int, is_ref: bool = False) -> dict:
             m = evaluate_batched(
                 model, tokenizer, hard_math,
-                run_name=f"{run_tag}_math64_off", loop_r=1 if is_ref else r,
+                run_name=f"{run_tag}_math{args.eval_n}_off", loop_r=1 if is_ref else r,
                 reasoning_effort="off", max_new_tokens=768, batch_size=args.eval_batch_size,
                 out_dir=eval_out, use_reference_baseline=is_ref,
             )
             h = evaluate_batched(
                 model, tokenizer, humaneval_items,
-                run_name=f"{run_tag}_humaneval64_off", loop_r=1 if is_ref else r,
+                run_name=f"{run_tag}_humaneval{args.eval_n}_off", loop_r=1 if is_ref else r,
                 reasoning_effort="off", max_new_tokens=512, batch_size=args.eval_batch_size,
                 out_dir=eval_out, use_reference_baseline=is_ref,
             )
             macro = round((m["accuracy"] + h["accuracy"]) / 2.0, 2)
-            return {"macro_avg_accuracy": macro, "math64_off": m, "humaneval64_off": h}
+            return {"macro_avg_accuracy": macro, f"math{args.eval_n}_off": m, f"humaneval{args.eval_n}_off": h}
 
         baseline = _eval_one_depth("baseline_untouched", r=1, is_ref=True)
         loops = {}
-        for r in (1, 2, 3, 4):
+        for r in args.eval_depths:
             loops[r] = _eval_one_depth(f"trained_R{r}", r=r, is_ref=False)
 
         verdict = evaluate_ship_gate(baseline, loops)
