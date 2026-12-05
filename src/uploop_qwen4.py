@@ -546,13 +546,16 @@ def load_qwen4_fp8(
     model_id: str = "Qwen/Qwen4-35B-A3B-FP8",
     offload_visual_to_cpu: bool = True,
     attn_implementation: str = "sdpa",
+    use_kernels: bool = False,
 ) -> tuple[nn.Module, Any]:
     """
-    Load Qwen4-35B-A3B-FP8 cleanly on 1x H100 80 GB in Google Colab.
+    Load Qwen4-35B-A3B-FP8 cleanly on 1x 80GB+ GPU (RTX PRO 6000 / H100 / A100).
 
     - Uses `attn_implementation="sdpa"` (upstream Qwen4 sets `_supports_flash_attn = False`).
+    - Defaults `use_kernels=False` to avoid `kernels-community/fla` Triton version mismatches
+      while keeping `FineGrainedFP8` Triton kernels active for the 256 FP8 MoE experts.
     - Upstream `_no_placement_params` keeps the 20.5B FP8 N-gram PLE table on CPU RAM (~21 GB)
-      automatically so the 35B MoE backbone occupies ~37 GB H100 VRAM, leaving ~43 GB free.
+      automatically so the 35B MoE backbone occupies ~37 GB VRAM.
     - Loads the official Qwen4 `tiktoken`-based tokenizer (`trust_remote_code=True`).
     """
     from transformers import AutoTokenizer, Qwen4MoeForConditionalGeneration
@@ -566,6 +569,7 @@ def load_qwen4_fp8(
         device_map="auto",
         dtype=torch.bfloat16,
         attn_implementation=attn_implementation,
+        use_kernels=use_kernels,
     )
 
     # Confirm PLE N-gram table stayed off GPU; move to CPU explicitly if somehow placed on CUDA
