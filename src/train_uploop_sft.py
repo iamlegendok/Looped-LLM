@@ -133,17 +133,23 @@ def chunked_ce_and_kl(
 # ---------------------------------------------------------------------------
 
 
-def _format_example(tokenizer: Any, prompt: str, response: str, max_seq_len: int) -> dict[str, torch.Tensor] | None:
+def _format_example(
+    tokenizer: Any,
+    prompt: str,
+    response: str,
+    max_seq_len: int,
+    reasoning_effort: str = "low",
+) -> dict[str, torch.Tensor] | None:
     """Format a (user, assistant) pair with Qwen4 chat template and mask prompt tokens (-100)."""
     prompt_msgs = [{"role": "user", "content": prompt}]
     full_msgs = [{"role": "user", "content": prompt}, {"role": "assistant", "content": response}]
 
     try:
         p_ids = tokenizer.apply_chat_template(
-            prompt_msgs, tools=[], add_generation_prompt=True, tokenize=True, reasoning_effort="low"
+            prompt_msgs, tools=[], add_generation_prompt=True, tokenize=True, reasoning_effort=reasoning_effort
         )
         f_ids = tokenizer.apply_chat_template(
-            full_msgs, tools=[], add_generation_prompt=False, tokenize=True, reasoning_effort="low"
+            full_msgs, tools=[], add_generation_prompt=False, tokenize=True, reasoning_effort=reasoning_effort
         )
     except TypeError:
         p_ids = tokenizer.apply_chat_template(prompt_msgs, add_generation_prompt=True, tokenize=True)
@@ -180,6 +186,8 @@ def load_stage1_dataset(
     max_seq_len: int = 2048,
     seed: int = 2026,
     mix_code_and_general: bool = True,
+    extra_pairs: list[tuple[str, str]] | None = None,
+    effort_modes: tuple[str, ...] = ("low",),
 ) -> tuple[list[dict[str, torch.Tensor]], list[dict[str, torch.Tensor]]]:
     """
     Load and tokenize a balanced Math/CoT + Python Code + General Instruction dataset for Stage 1.
@@ -288,6 +296,10 @@ def load_stage1_dataset(
                 print(f"[train_sft] Skipping {ds_id}: {exc}")
         raw_pairs.extend(gen_pairs[: gen_quota * 2])
 
+    if extra_pairs:
+        raw_pairs.extend(extra_pairs)
+        print(f"[train_sft] Added {len(extra_pairs)} custom extra pairs (e.g. LEGO sequential ordering)")
+
     if not raw_pairs:
         raise RuntimeError("Could not load any Stage 1 dataset from HuggingFace.")
 
@@ -296,7 +308,8 @@ def load_stage1_dataset(
 
     examples: list[dict[str, torch.Tensor]] = []
     for u, a in raw_pairs:
-        ex = _format_example(tokenizer, u, a, max_seq_len=max_seq_len)
+        eff = rng.choice(effort_modes)
+        ex = _format_example(tokenizer, u, a, max_seq_len=max_seq_len, reasoning_effort=eff)
         if ex is not None:
             examples.append(ex)
         if len(examples) >= target_total:

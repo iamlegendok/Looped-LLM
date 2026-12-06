@@ -41,6 +41,7 @@ from src.eval_harness import (
     load_eval_suite,
     parse_qwen4_output,
 )
+from src.lego_benchmark import verify_assembly_order
 from src.uploop_qwen4 import (
     UpLoopConfig,
     apply_uploop,
@@ -203,6 +204,14 @@ def evaluate_batched(
                     passed, extracted = check_python_unit_tests(
                         full_txt, it.gold["prompt"], it.gold["test"], it.gold["entry_point"]
                     )
+                elif it.task == "lego_assembly":
+                    passed, _, extracted = verify_assembly_order(
+                        full_txt,
+                        num_parts=int(it.gold["num_parts"]),
+                        edges=it.gold["edges"],
+                        require_lex_smallest=bool(it.gold.get("require_lex_smallest", True)),
+                        canonical_order=it.gold.get("canonical_order"),
+                    )
                 else:
                     passed, extracted = False, ""
 
@@ -211,7 +220,11 @@ def evaluate_batched(
                     "task": it.task,
                     "passed": bool(passed),
                     "extracted": extracted,
-                    "gold": it.gold if it.task != "humaneval" else it.gold["entry_point"],
+                    "gold": (
+                        it.gold
+                        if it.task not in ("humaneval", "lego_assembly")
+                        else (it.gold["entry_point"] if it.task == "humaneval" else f"{it.gold['num_parts']} parts")
+                    ),
                     "gen_tokens": len(comp),
                     "content_preview": full_txt[:300],
                 }

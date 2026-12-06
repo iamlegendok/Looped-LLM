@@ -62,6 +62,10 @@ class UpLoopConfig:
     lora_dropout: float = 0.0
     lora_include_hyper_connections: bool = True
     lora_include_shared_expert: bool = True
+    # Track B v2: if True, PEFT LoRA adapters are bypassed on r=1 and active ONLY on r>=2!
+    # Guarantees R=1 is mathematically 0-ULP identical to untouched Qwen4 (0.00% one-loop tax)
+    # while dedicating 100% of all 25.4M LoRA params exclusively to multi-pass refinement!
+    lora_only_on_loops: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -103,6 +107,27 @@ def _eval_gate(param: torch.Tensor, gate_type: str) -> torch.Tensor:
         # 2*sigmoid(0) - 1 == 0.0 exactly, range (-1, 1), d/ds at 0 == 0.5
         return 2.0 * torch.sigmoid(param) - 1.0
     raise ValueError(f"Unsupported gate_type={gate_type!r}. Use 'tanh_zero' or 'shifted_sigmoid'.")
+
+
+@contextmanager
+def _layer_lora_disabled(layer: nn.Module):
+    """
+    Temporarily bypass PEFT LoRA adapters inside `layer` ONLY (used for pass r=1 when
+    `lora_only_on_loops=True`), restoring their exact prior state on exit so outer
+    `reference_policy_context` / `disable_adapter()` is always respected.
+    Compatible with gradient checkpointing recomputation because it runs inside `forward()`.
+    """
+    toggled: list[nn.Module] = []
+    for mod in layer.modules():
+        if hasattr(mod, "enable_adapters") and hasattr(mod, "disable_adapters"):
+            if not mod.disable_adapters:
+                mod.enable_adapters(False)
+                toggled.append(mod)
+    try:
+        yield
+    finally:
+        for mod in toggled:
+            mod.enable_adapters(True)
 
 
 def _attention_r1_with_cache_capture(
@@ -383,11 +408,23 @@ class UpLoopQwen4DecoderLayer(GradientCheckpointingLayer):
         **kwargs: Any,
     ) -> torch.Tensor:
         r_total = self.active_r
+        loop_exclusive = bool(self.uploop_config.lora_only_on_loops)
 
         # Fast path for R = 1: invoke untouched wrapped layer directly (guaranteed 0-ULP parity!)
         if r_total <= 1:
             if getattr(self.layer, "gradient_checkpointing", False):
                 self.layer.gradient_checkpointing = False
+            if loop_exclusive:
+                with _layer_lora_disabled(self.layer):
+                    return self.layer(
+                        hidden_states,
+                        position_embeddings=position_embeddings,
+                        attention_mask=attention_mask,
+                        conv_mask=conv_mask,
+                        cache=cache,
+                        ple_input_ids=ple_input_ids,
+                        **kwargs,
+                    )
             return self.layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
@@ -402,31 +439,61 @@ class UpLoopQwen4DecoderLayer(GradientCheckpointingLayer):
         layer = self.layer
 
         # ---- Loop r = 1: standard Qwen4 full-attention + MoE, capturing KV & QSA mask ----
-        mixed_attn_in, hyper_input, injection_weights = layer.attn_hyper_connection(hidden_states)
-        (
-            attn_out,
-            cached_k,
-            cached_v,
-            cached_topk,
-            cached_sparse_mask,
-            cached_compressed_k,
-        ) = _attention_r1_with_cache_capture(
-            layer.self_attn,
-            mixed_attn_in,
-            position_embeddings=position_embeddings,
-            attention_mask=attention_mask,
-            cache=cache,
-            capture_compressed_k=self.uploop_config.recompute_indexer_q,
-            helpers=helpers,
-            **kwargs,
-        )
-        injection = attn_out.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        # When `lora_only_on_loops=True`, LoRA is bypassed on r=1 so r=1 produces exact untouched
+        # Qwen4 hidden states and 1x KV cache, while ALL 25.4M LoRA params engage ONLY on r >= 2!
+        if loop_exclusive:
+            with _layer_lora_disabled(layer):
+                mixed_attn_in, hyper_input, injection_weights = layer.attn_hyper_connection(hidden_states)
+                (
+                    attn_out,
+                    cached_k,
+                    cached_v,
+                    cached_topk,
+                    cached_sparse_mask,
+                    cached_compressed_k,
+                ) = _attention_r1_with_cache_capture(
+                    layer.self_attn,
+                    mixed_attn_in,
+                    position_embeddings=position_embeddings,
+                    attention_mask=attention_mask,
+                    cache=cache,
+                    capture_compressed_k=self.uploop_config.recompute_indexer_q,
+                    helpers=helpers,
+                    **kwargs,
+                )
+                injection = attn_out.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+                hidden_states = hyper_input + injection.flatten(-2)
 
-        mixed_mlp_in, hyper_input, injection_weights = layer.mlp_hyper_connection(hidden_states)
-        mlp_out = layer.mlp(mixed_mlp_in)
-        injection = mlp_out.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+                mixed_mlp_in, hyper_input, injection_weights = layer.mlp_hyper_connection(hidden_states)
+                mlp_out = layer.mlp(mixed_mlp_in)
+                injection = mlp_out.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+                hidden_states = hyper_input + injection.flatten(-2)
+        else:
+            mixed_attn_in, hyper_input, injection_weights = layer.attn_hyper_connection(hidden_states)
+            (
+                attn_out,
+                cached_k,
+                cached_v,
+                cached_topk,
+                cached_sparse_mask,
+                cached_compressed_k,
+            ) = _attention_r1_with_cache_capture(
+                layer.self_attn,
+                mixed_attn_in,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                cache=cache,
+                capture_compressed_k=self.uploop_config.recompute_indexer_q,
+                helpers=helpers,
+                **kwargs,
+            )
+            injection = attn_out.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+            hidden_states = hyper_input + injection.flatten(-2)
+
+            mixed_mlp_in, hyper_input, injection_weights = layer.mlp_hyper_connection(hidden_states)
+            mlp_out = layer.mlp(mixed_mlp_in)
+            injection = mlp_out.unsqueeze(-2) * injection_weights.unsqueeze(-1)
+            hidden_states = hyper_input + injection.flatten(-2)
 
         # ---- Loops r = 2..R: gated refinement with strict 1x shared KV cache ----
         gate_type = self.uploop_config.gate_type

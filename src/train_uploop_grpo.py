@@ -31,6 +31,7 @@ from .eval_harness import (
     extract_boxed,
     parse_qwen4_output,
 )
+from .lego_benchmark import generate_assembly_problem, verify_assembly_order
 from .train_uploop_sft import build_optimizer, chunked_ce_and_kl
 from .uploop_qwen4 import (
     DEFAULT_FULL_ATTENTION_LAYERS,
@@ -60,6 +61,8 @@ class RLPrompt:
 def load_rlvr_prompts(
     num_prompts: int = 1500,
     seed: int = 2026,
+    include_lego: bool = False,
+    num_lego: int = 240,
 ) -> list[RLPrompt]:
     """Load hard verifiable math + Python coding prompts (strictly excluding MATH-500 & HumanEval eval sets!)."""
     from datasets import load_dataset
@@ -136,6 +139,27 @@ def load_rlvr_prompts(
     except Exception as exc:
         print(f"[train_grpo] Skipping MBPP: {exc}")
 
+    # 3. Optional deterministic Multi-Step Sequential Assembly / Manual Ordering (LEGO-style DAGs, disjoint seeds 50000+)
+    if include_lego and num_lego > 0:
+        rng_lego = random.Random(seed + 50000)
+        for i in range(num_lego):
+            n_parts = rng_lego.choice([18, 22, 26, 30, 34, 40, 46])
+            prob = generate_assembly_problem(seed=50000 + i, num_parts=n_parts, require_lex_smallest=True)
+            prompts.append(
+                RLPrompt(
+                    prompt_id=f"lego_rl_{n_parts}p_{i}",
+                    domain="lego",
+                    prompt=prob["prompt"],
+                    gold={
+                        "num_parts": prob["num_parts"],
+                        "edges": prob["edges"],
+                        "canonical_order": prob["canonical_order"],
+                        "require_lex_smallest": True,
+                    },
+                )
+            )
+        print(f"  -> Added {num_lego} deterministic LEGO sequential assembly prompts")
+
     if not prompts:
         raise RuntimeError("No RLVR prompts could be loaded!")
 
@@ -162,6 +186,15 @@ def score_rollout(item: RLPrompt, content_text: str, reasoning_text: str) -> flo
             timeout_sec=6.0,
         )
         return 1.0 if ok else 0.0
+    if item.domain == "lego":
+        _, reward, _ = verify_assembly_order(
+            full_text,
+            num_parts=int(item.gold["num_parts"]),
+            edges=item.gold["edges"],
+            require_lex_smallest=bool(item.gold.get("require_lex_smallest", True)),
+            canonical_order=item.gold.get("canonical_order"),
+        )
+        return float(reward)
     return 0.0
 
 
@@ -225,7 +258,9 @@ def run_grpo_training(
     total_steps: int = 400,
     group_size: int = 4,
     max_new_tokens: int = 1024,
+    max_new_tokens_off: int | None = None,
     reasoning_effort: str = "low",
+    effort_modes: tuple[str, ...] | None = None,
     gate_lr: float = 2e-3,
     lora_lr: float = 2e-5,
     kl_beta: float = 0.04,
@@ -233,6 +268,8 @@ def run_grpo_training(
     mu_epochs: int = 2,
     r1_anchor_every: int = 4,
     save_every: int = 10,
+    count_actual_updates: bool = False,
+    max_attempts: int | None = None,
     detach_prev_loops: bool = False,
     seed: int = 2026,
 ) -> None:
@@ -262,13 +299,33 @@ def run_grpo_training(
             start_step = int(ts.get("step", meta.get("step", 0)))
             print(f"[train_grpo] Resumed from {latest_dir} at step {start_step}")
 
+    uploop_cfg = getattr(model, "uploop_config", None)
+    loop_exclusive = bool(getattr(uploop_cfg, "lora_only_on_loops", False))
+    modes = tuple(effort_modes) if effort_modes else (reasoning_effort,)
+
     rng = random.Random(seed + start_step)
     t0 = time.time()
 
-    for step in range(start_step + 1, total_steps + 1):
+    updates_done = start_step
+    attempt = 0
+    attempt_cap = max_attempts if max_attempts is not None else (total_steps * 4 if count_actual_updates else total_steps)
+    last_saved_step = start_step
+
+    while updates_done < total_steps and attempt < attempt_cap:
+        attempt += 1
+        step = updates_done + 1 if count_actual_updates else start_step + attempt
+        if not count_actual_updates and step > total_steps:
+            break
+
         item = prompts[rng.randrange(len(prompts))]
         train_r = rng.choice([2, 3])
-        prompt_ids = format_qwen4_prompt_ids(tokenizer, item.prompt, reasoning_effort, device)
+        active_effort = rng.choice(modes)
+        step_max_toks = (
+            int(max_new_tokens_off)
+            if (active_effort == "off" and max_new_tokens_off is not None)
+            else int(max_new_tokens)
+        )
+        prompt_ids = format_qwen4_prompt_ids(tokenizer, item.prompt, active_effort, device)
         prompt_len = int(prompt_ids.shape[1])
 
         # ---- 1. On-Policy Rollouts at Looped Depth R (1x KV Cache!) ----
@@ -283,7 +340,7 @@ def run_grpo_training(
             gen_out = model.generate(
                 input_ids=batch_prompt,
                 attention_mask=attn_mask,
-                max_new_tokens=max_new_tokens,
+                max_new_tokens=step_max_toks,
                 do_sample=True,
                 temperature=1.0,
                 top_p=0.95,
@@ -313,6 +370,8 @@ def run_grpo_training(
             rewards.append(rew)
 
         if len(rollout_seqs) < 2:
+            if not count_actual_updates:
+                updates_done = step
             continue
 
         rew_t = torch.tensor(rewards, dtype=torch.float32)
@@ -321,7 +380,12 @@ def run_grpo_training(
 
         # Skip zero-variance groups (all right or all wrong) to avoid noisy zero-signal updates
         if rew_std < 1e-5:
-            print(f"[grpo {step:4d}/{total_steps}] R={train_r} {item.domain} mean_r={rew_mean:.2f} (std=0, skip)")
+            print(
+                f"[grpo upd {updates_done:3d}/{total_steps} | try {attempt:3d}] "
+                f"R={train_r} {item.domain:4s} eff={active_effort:3s} mean_r={rew_mean:.2f} (std=0, skip)"
+            )
+            if not count_actual_updates:
+                updates_done = step
             continue
 
         advantages = (rew_t - rew_mean) / (rew_std + 1e-6)
@@ -367,8 +431,13 @@ def run_grpo_training(
                 ep_pg_loss += float(pg_loss.detach().item()) / len(rollout_seqs)
                 ep_kl_val += float(kl_k3.detach().item()) / len(rollout_seqs)
 
-            # ---- 4. Periodic R=1 Zero-Tax KL Anchor Step (guarantees R=1 stays locked to Qwen4!) ----
-            if (mu_idx == max(1, int(mu_epochs)) - 1) and (step % r1_anchor_every == 0) and hasattr(model, "peft_config"):
+            # ---- 4. Periodic R=1 Zero-Tax KL Anchor (skipped when lora_only_on_loops=True since R=1 is 0-ULP exact!) ----
+            if (
+                not loop_exclusive
+                and (mu_idx == max(1, int(mu_epochs)) - 1)
+                and (step % r1_anchor_every == 0)
+                and hasattr(model, "peft_config")
+            ):
                 anchor_seq = rollout_seqs[0]
                 anchor_ref = ref_lps[0]
                 with loop_depth_context(model, 1):
@@ -387,11 +456,14 @@ def run_grpo_training(
             step_pg_loss = ep_pg_loss
             step_kl_val = ep_kl_val
 
+        updates_done = step
         gstats = get_gate_stats(model)
         rec = {
             "step": step,
+            "attempt": attempt,
             "mode": "grpo",
             "train_r": train_r,
+            "effort": active_effort,
             "domain": item.domain,
             "mean_reward": round(rew_mean, 4),
             "pg_loss": round(step_pg_loss, 5),
@@ -405,15 +477,22 @@ def run_grpo_training(
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
         print(
-            f"[grpo {step:4d}/{total_steps}] R={train_r} {item.domain:4s} rew={rew_mean:.2f} "
-            f"pg={step_pg_loss:+.4f} kl={step_kl_val:.4f} r1kl={r1_kl_val:.4f} gnorm={grad_norm:.3f} "
+            f"[grpo {step:4d}/{total_steps} | try {attempt:3d}] R={train_r} {item.domain:4s} eff={active_effort:3s} "
+            f"rew={rew_mean:.2f} pg={step_pg_loss:+.4f} kl={step_kl_val:.4f} r1kl={r1_kl_val:.4f} gnorm={grad_norm:.3f} "
             f"| gate|a|={gstats['global_attn_abs_mean']:.4f} |m|={gstats['global_mlp_abs_mean']:.4f}"
         )
 
         if (step % save_every == 0) or (step == total_steps):
             save_uploop_checkpoint(model, latest_dir, extra_state={"step": step, "mode": "grpo"})
             torch.save({"step": step, "optimizer": optimizer.state_dict()}, latest_dir / "trainer_state.pt")
-            print(f"  -> Saved GRPO checkpoint to {latest_dir}")
+            last_saved_step = step
+            print(f"  -> Saved GRPO checkpoint (update {step}) to {latest_dir}")
+
+    # Always save final weights even if the loop ended on a skipped prompt or hit max_attempts!
+    if updates_done > last_saved_step:
+        save_uploop_checkpoint(model, latest_dir, extra_state={"step": updates_done, "mode": "grpo"})
+        torch.save({"step": updates_done, "optimizer": optimizer.state_dict()}, latest_dir / "trainer_state.pt")
+        print(f"  -> Saved final GRPO checkpoint (update {updates_done}) to {latest_dir}")
 
 
 # ---------------------------------------------------------------------------

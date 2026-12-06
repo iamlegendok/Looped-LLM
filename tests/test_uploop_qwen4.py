@@ -91,6 +91,39 @@ class TestPurePythonLogic(unittest.TestCase):
         self.assertFalse(v_fail["SHIP_GATE_PASSED"])
         self.assertFalse(v_fail["no_one_loop_tax_passed"])
 
+    def test_lego_benchmark_generator_and_verifier(self):
+        from src.lego_benchmark import build_lego_eval_suite, generate_assembly_problem, verify_assembly_order
+
+        prob = generate_assembly_problem(seed=42, num_parts=24, require_lex_smallest=True)
+        canon = prob["canonical_order"]
+        ok, rew, tag = verify_assembly_order(
+            f"Final order: \\boxed{{{', '.join(map(str, canon))}}}",
+            prob["num_parts"],
+            prob["edges"],
+            require_lex_smallest=True,
+            canonical_order=canon,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(rew, 1.0)
+        self.assertEqual(tag, "exact_pass")
+
+        # Reversed order violates DAG edges
+        ok_bad, rew_bad, tag_bad = verify_assembly_order(
+            f"\\boxed{{{', '.join(map(str, reversed(canon)))}}}",
+            prob["num_parts"],
+            prob["edges"],
+            require_lex_smallest=True,
+            canonical_order=canon,
+        )
+        self.assertFalse(ok_bad)
+        self.assertIn("dag_violations", tag_bad)
+        self.assertLess(rew_bad, 0.3)
+
+        # Held-out suite reaches 86 parts
+        suite = build_lego_eval_suite(num_items=16)
+        self.assertEqual(len(suite), 16)
+        self.assertEqual(max(x.meta["num_parts"] for x in suite), 86)
+
     def test_lora_regex_never_matches_deltanet(self):
         from src.uploop_qwen4 import DEFAULT_FULL_ATTENTION_LAYERS, UpLoopConfig, _build_lora_target_regex
 
@@ -483,6 +516,73 @@ if HAS_TORCH:
                 x[:0], w_fp8, scales, zero_counts, zero_counts, block_size
             )
             self.assertEqual(tuple(out_zero.shape), (0, n_out))
+
+        def test_loop_exclusive_lora_0ulp_at_r1_and_active_at_r2_r3(self):
+            from src.uploop_qwen4 import UpLoopConfig, apply_uploop, get_looped_layers, loop_depth_context
+
+            class _MockPeftLinear(nn.Module):
+                """Exact PEFT LoraLayer toggle contract (`disable_adapters` + `enable_adapters`)."""
+                def __init__(self, base: nn.Linear):
+                    super().__init__()
+                    self.base_layer = base
+                    self.lora_a = nn.Parameter(torch.randn(base.in_features, 4) * 0.2)
+                    self.lora_b = nn.Parameter(torch.randn(4, base.out_features) * 0.2)
+                    self._disable_adapters = False
+
+                @property
+                def disable_adapters(self) -> bool:
+                    return self._disable_adapters
+
+                def enable_adapters(self, enabled: bool) -> None:
+                    self._disable_adapters = not enabled
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    out = self.base_layer(x)
+                    if not self._disable_adapters:
+                        out = out + (x @ self.lora_a) @ self.lora_b
+                    return out
+
+            torch.manual_seed(11)
+            m = _MockQwen4ForCondGen()
+            ids = torch.tensor([[1, 5, 9, 13, 17, 21]], dtype=torch.long)
+
+            # Capture exact untouched baseline logits BEFORE wrapping or adding non-zero LoRA
+            with torch.no_grad():
+                untouched_logits = m(input_ids=ids, use_cache=False).logits.clone()
+
+            # Inject a NON-ZERO PEFT LoRA adapter on layer 3 q_proj & o_proj and wrap with lora_only_on_loops=True
+            apply_uploop(
+                m,
+                UpLoopConfig(loop_layers=[3], max_trained_r=3, lora_only_on_loops=True),
+                helpers_provider=_mock_helpers,
+            )
+            lyr = get_looped_layers(m)[0]
+            lyr.layer.self_attn.q_proj = _MockPeftLinear(lyr.layer.self_attn.q_proj)
+            lyr.layer.self_attn.o_proj = _MockPeftLinear(lyr.layer.self_attn.o_proj)
+
+            # Perturb gates to non-zero too!
+            with torch.no_grad():
+                for p in list(lyr.uploop_gate_attn) + list(lyr.uploop_gate_mlp):
+                    p.fill_(0.35)
+
+            # 1. R=1 MUST STILL BE 0-ULP IDENTICAL to untouched Qwen4 even with non-zero LoRA + non-zero gates!
+            with loop_depth_context(m, 1):
+                r1_logits = m(input_ids=ids, use_cache=False).logits
+                self.assertEqual(float((r1_logits - untouched_logits).abs().max().item()), 0.0)
+                r1_logits.sum().backward()
+                self.assertIsNone(lyr.layer.self_attn.q_proj.lora_a.grad)
+                self.assertIsNone(lyr.uploop_gate_attn[0].grad)
+
+            # 2. R=2 MUST engage BOTH non-zero LoRA and UpLoop gates and receive non-zero gradients!
+            m.zero_grad(set_to_none=True)
+            with loop_depth_context(m, 2):
+                r2_logits = m(input_ids=ids, use_cache=False).logits
+                self.assertGreater(float((r2_logits - untouched_logits).abs().max().item()), 1e-3)
+                r2_logits.sum().backward()
+                self.assertIsNotNone(lyr.layer.self_attn.q_proj.lora_a.grad)
+                self.assertGreater(float(lyr.layer.self_attn.q_proj.lora_a.grad.abs().sum().item()), 0.0)
+                self.assertIsNotNone(lyr.uploop_gate_attn[0].grad)
+                self.assertGreater(float(lyr.uploop_gate_attn[0].grad.abs().sum().item()), 0.0)
 
         def test_layer_probe_end_to_end(self):
             from src.probe_layers import run_layer_probe
