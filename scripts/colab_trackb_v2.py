@@ -86,6 +86,10 @@ def main() -> None:
     parser.add_argument("--grpo_group_size", type=int, default=4)
     parser.add_argument("--grpo_mu_epochs", type=int, default=2)
     parser.add_argument("--eval_batch_size", type=int, default=8)
+    parser.add_argument("--n_math", type=int, default=24)
+    parser.add_argument("--n_aime", type=int, default=16)
+    parser.add_argument("--n_lego", type=int, default=16)
+    parser.add_argument("--n_he", type=int, default=32)
     parser.add_argument("--skip_sft", action="store_true")
     parser.add_argument("--skip_grpo", action="store_true")
     parser.add_argument("--skip_eval", action="store_true")
@@ -222,34 +226,34 @@ def main() -> None:
         ood_final = eval_ood_nll(model, tokenizer, depths=(1, 2, 3, 4), n_math=32, n_code=32, max_len=768)
 
         all_math = load_eval_suite(["math500"], max_per_task=None)
-        hard_math = [x for x in all_math if x.meta.get("level") == 5][:24]
-        aime_items = load_eval_suite(["aime"], max_per_task=24)
-        lego_items = build_lego_eval_suite(num_items=16, seed_offset=90000)
-        humaneval_items = load_eval_suite(["humaneval"], max_per_task=32)
+        hard_math = [x for x in all_math if x.meta.get("level") == 5][: args.n_math]
+        aime_items = load_eval_suite(["aime"], max_per_task=args.n_aime)
+        lego_items = build_lego_eval_suite(num_items=args.n_lego, seed_offset=90000)
+        humaneval_items = load_eval_suite(["humaneval"], max_per_task=args.n_he)
 
         def _eval_depth(run_tag: str, r: int, is_ref: bool = False) -> dict:
             t_d = time.time()
             m_low = evaluate_batched(
                 model, tokenizer, hard_math,
-                run_name=f"{run_tag}_mathL5_24_low", loop_r=1 if is_ref else r,
+                run_name=f"{run_tag}_mathL5_{args.n_math}_low", loop_r=1 if is_ref else r,
                 reasoning_effort="low", max_new_tokens=1536, batch_size=args.eval_batch_size,
                 out_dir=eval_out, use_reference_baseline=is_ref,
             )
             aime_low = evaluate_batched(
                 model, tokenizer, aime_items,
-                run_name=f"{run_tag}_aime24_low", loop_r=1 if is_ref else r,
+                run_name=f"{run_tag}_aime{args.n_aime}_low", loop_r=1 if is_ref else r,
                 reasoning_effort="low", max_new_tokens=2048, batch_size=args.eval_batch_size,
                 out_dir=eval_out, use_reference_baseline=is_ref,
             )
             lego_low = evaluate_batched(
                 model, tokenizer, lego_items,
-                run_name=f"{run_tag}_lego16_low", loop_r=1 if is_ref else r,
+                run_name=f"{run_tag}_lego{args.n_lego}_low", loop_r=1 if is_ref else r,
                 reasoning_effort="low", max_new_tokens=1024, batch_size=args.eval_batch_size,
                 out_dir=eval_out, use_reference_baseline=is_ref,
             )
             he_off = evaluate_batched(
                 model, tokenizer, humaneval_items,
-                run_name=f"{run_tag}_humaneval32_off", loop_r=1 if is_ref else r,
+                run_name=f"{run_tag}_humaneval{args.n_he}_off", loop_r=1 if is_ref else r,
                 reasoning_effort="off", max_new_tokens=512, batch_size=args.eval_batch_size,
                 out_dir=eval_out, use_reference_baseline=is_ref,
             )
@@ -257,10 +261,10 @@ def main() -> None:
             return {
                 "macro_avg_accuracy": macro,
                 "wall_sec_total": round(time.time() - t_d, 1),
-                "mathL5_24_low": m_low,
-                "aime24_low": aime_low,
-                "lego16_low": lego_low,
-                "humaneval32_off": he_off,
+                "mathL5_low": m_low,
+                "aime_low": aime_low,
+                "lego_low": lego_low,
+                "humaneval_off": he_off,
             }
 
         # R=1 is mathematically 0-ULP identical to untouched Base Qwen4 -> evaluate ONCE!
@@ -284,7 +288,7 @@ def main() -> None:
         print("\n================ FINAL TRACK B v2 SHIP-GATE VERDICT ================")
         print(json.dumps(verdict, indent=2))
         print("\n--- Per-Benchmark Breakdown (Base/R=1 vs R=2 vs R=3) ---")
-        for bname in ("mathL5_24_low", "aime24_low", "lego16_low", "humaneval32_off"):
+        for bname in ("mathL5_low", "aime_low", "lego_low", "humaneval_off"):
             b_acc = baseline[bname]["accuracy"]
             r2_acc = loops[2][bname]["accuracy"]
             r3_acc = loops[3][bname]["accuracy"]
