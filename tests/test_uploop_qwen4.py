@@ -124,6 +124,54 @@ class TestPurePythonLogic(unittest.TestCase):
         self.assertEqual(len(suite), 16)
         self.assertEqual(max(x.meta["num_parts"] for x in suite), 86)
 
+    def test_gguf_sidecar_export_and_verify(self):
+        if not HAS_TORCH:
+            return
+        from scripts.export_uploop_gguf_sidecar import export_uploop_checkpoint_to_gguf, read_gguf_v3_summary
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ckpt"
+            (ckpt / "lora_adapter").mkdir(parents=True)
+            cfg = {
+                "loop_layers": [3, 7],
+                "max_trained_r": 3,
+                "gate_type": "tanh_zero",
+                "lora_r": 4,
+                "lora_alpha": 8,
+                "lora_only_on_loops": True,
+            }
+            (ckpt / "uploop_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            gates = {}
+            for lidx in (3, 7):
+                for i in (0, 1):
+                    gates[f"layer_{lidx}.gate_attn.{i}"] = torch.full((4, 16), 0.1 * (i + 1))
+                    gates[f"layer_{lidx}.gate_mlp.{i}"] = torch.full((4, 16), -0.05 * (i + 1))
+            torch.save(gates, ckpt / "uploop_gates.pt")
+
+            # Fake PEFT adapter_model.bin containing active q_proj + unused k_proj (must be dropped!)
+            sd = {
+                "base_model.model.model.language_model.layers.3.layer.self_attn.q_proj.lora_A.weight": torch.randn(4, 16),
+                "base_model.model.model.language_model.layers.3.layer.self_attn.q_proj.lora_B.weight": torch.randn(32, 4),
+                "base_model.model.model.language_model.layers.3.layer.self_attn.k_proj.lora_A.weight": torch.zeros(4, 16),
+                "base_model.model.model.language_model.layers.3.layer.self_attn.k_proj.lora_B.weight": torch.zeros(16, 4),
+            }
+            torch.save(sd, ckpt / "lora_adapter" / "adapter_model.bin")
+
+            out_gguf = Path(tmp) / "sidecar.gguf"
+            res = export_uploop_checkpoint_to_gguf(ckpt, out_gguf, lora_dtype="f16")
+            self.assertEqual(res["lora_pairs_exported"], 1)
+            self.assertEqual(res["lora_pairs_skipped_unused_kv"], 1)
+
+            parsed = read_gguf_v3_summary(out_gguf)
+            self.assertEqual(parsed["version"], 3)
+            self.assertTrue(parsed["metadata"]["uploop.lora_only_on_loops"])
+            self.assertEqual(parsed["metadata"]["uploop.loop_layers"], [3, 7])
+            # PyTorch (4, 16) -> ggml dims (16, 4); lora_a (4, 16) -> (16, 4); lora_b (32, 4) -> (4, 32)
+            self.assertEqual(parsed["tensors"]["blk.3.uploop_gate_attn.r2"]["ggml_dims"], [16, 4])
+            self.assertEqual(parsed["tensors"]["blk.3.uploop.attn_q.lora_a"]["ggml_dims"], [16, 4])
+            self.assertEqual(parsed["tensors"]["blk.3.uploop.attn_q.lora_b"]["ggml_dims"], [4, 32])
+            self.assertNotIn("blk.3.uploop.attn_k.lora_a", parsed["tensors"])
+
     def test_lora_regex_never_matches_deltanet(self):
         from src.uploop_qwen4 import DEFAULT_FULL_ATTENTION_LAYERS, UpLoopConfig, _build_lora_target_regex
 
