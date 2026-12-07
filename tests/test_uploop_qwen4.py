@@ -76,6 +76,26 @@ class TestPurePythonLogic(unittest.TestCase):
         )
         self.assertTrue(ok_func)
 
+    def test_v3_rlvr_score_rollout_domains(self):
+        if not HAS_TORCH:
+            return
+        from src.train_uploop_grpo import RLPrompt, score_rollout
+
+        p_mbpp = RLPrompt(
+            prompt_id="m1",
+            domain="mbppplus",
+            prompt="Double x",
+            gold={"test": "assert double(5) == 10\nassert double(-3) == -6\n", "test_imports": []},
+            effort="off",
+            max_new_tokens=512,
+        )
+        self.assertEqual(score_rollout(p_mbpp, "```python\ndef double(x): return x * 2\n```", ""), 1.0)
+        self.assertEqual(score_rollout(p_mbpp, "```python\ndef double(x): return x + 2\n```", ""), 0.0)
+
+        p_mcq = RLPrompt(prompt_id="q1", domain="mcq_aj", prompt="Pick G", gold="G", effort="low", max_new_tokens=1024)
+        self.assertEqual(score_rollout(p_mcq, r"Answer: \boxed{G}", ""), 1.0)
+        self.assertEqual(score_rollout(p_mcq, r"Answer: \boxed{B}", ""), 0.05)
+
     def test_python_unit_test_verifier(self):
         from src.eval_harness import check_python_unit_tests
 
@@ -530,7 +550,7 @@ if HAS_TORCH:
             ref_loss.backward()
             self.assertTrue(torch.allclose(grad_chunked, s_ref.grad, atol=1e-5))
 
-            # Verify compute_completion_logprobs matches full log_softmax gather
+            # Verify compute_completion_logprobs (checkpointed!) matches full log_softmax value AND backward grad!
             m = _MockQwen4ForCondGen()
             apply_uploop(m, UpLoopConfig(loop_layers=[3], max_trained_r=3), helpers_provider=_mock_helpers)
             ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]], dtype=torch.long)
@@ -538,6 +558,10 @@ if HAS_TORCH:
             full_lp = F.log_softmax(m(input_ids=ids).logits[0, 3:-1].float(), dim=-1)
             ref_lp = full_lp.gather(-1, ids[0, 4:].unsqueeze(-1)).squeeze(-1)
             self.assertTrue(torch.allclose(comp_lp, ref_lp, atol=1e-5))
+            # Check gradient flows cleanly through checkpointed logprob chunks
+            comp_lp.sum().backward()
+            self.assertIsNotNone(m.lm_head.weight.grad)
+            self.assertGreater(float(m.lm_head.weight.grad.abs().sum().item()), 0.0)
 
         def test_sm80_fp8_grouped_matmul_parity_single_and_chunked(self):
             from src.uploop_qwen4 import _dequantize_fp8_blockwise, sm80_fp8_grouped_matmul

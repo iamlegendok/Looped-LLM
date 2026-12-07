@@ -29,6 +29,7 @@ from .eval_harness import (
     check_math_equivalence,
     check_python_unit_tests,
     extract_boxed,
+    extract_python_code,
     parse_qwen4_output,
 )
 from .lego_benchmark import generate_assembly_problem, verify_assembly_order
@@ -53,9 +54,11 @@ from .uploop_qwen4 import (
 @dataclass
 class RLPrompt:
     prompt_id: str
-    domain: str  # "math" or "code"
+    domain: str  # "math", "code", "lego", "lcb", "mbppplus", "mcq_aj"
     prompt: str
-    gold: Any  # math answer string or code test dict
+    gold: Any  # math answer string, code test dict, or MCQ letter
+    effort: str | None = None
+    max_new_tokens: int | None = None
 
 
 def load_rlvr_prompts(
@@ -168,6 +171,35 @@ def load_rlvr_prompts(
     return prompts[:num_prompts]
 
 
+def _run_mbppplus_script(response_text: str, test_script: str, test_imports: list[str] | None = None, timeout_sec: float = 5.0) -> bool:
+    """Run adversarial EvalPlus MBPP+ test suite in a clean timeout-protected subprocess."""
+    import subprocess
+    import sys
+    import tempfile
+
+    code = extract_python_code(response_text)
+    if not code.strip():
+        return False
+    preamble = (
+        "from typing import *\n"
+        "from collections import *\n"
+        "from itertools import *\n"
+        "from functools import *\n"
+        "import math, re, sys\n"
+    )
+    if test_imports:
+        preamble += "\n".join(str(x) for x in test_imports) + "\n"
+    full_script = f"{preamble}\n{code}\n\n{test_script}\n"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        p = Path(tmpdir) / "test_mbppplus.py"
+        p.write_text(full_script, encoding="utf-8")
+        try:
+            proc = subprocess.run([sys.executable, str(p)], capture_output=True, text=True, timeout=timeout_sec)
+            return proc.returncode == 0
+        except Exception:
+            return False
+
+
 def score_rollout(item: RLPrompt, content_text: str, reasoning_text: str) -> float:
     """Deterministic verifiable reward in [0.0, 1.0]."""
     full_text = content_text if content_text else reasoning_text
@@ -186,6 +218,32 @@ def score_rollout(item: RLPrompt, content_text: str, reasoning_text: str) -> flo
             timeout_sec=6.0,
         )
         return 1.0 if ok else 0.0
+    if item.domain == "mbppplus":
+        ok = _run_mbppplus_script(
+            full_text,
+            test_script=str(item.gold["test"]),
+            test_imports=item.gold.get("test_imports"),
+            timeout_sec=5.0,
+        )
+        return 1.0 if ok else 0.0
+    if item.domain == "lcb":
+        from scripts.bench_llama_server import check_livecodebench_tests
+
+        ok, _ = check_livecodebench_tests(
+            full_text,
+            starter_code=str(item.gold.get("starter_code", "")),
+            test_cases=item.gold["tests"],
+            func_name=str(item.gold.get("func_name", "")),
+            timeout_sec=3.0,
+        )
+        return 1.0 if ok else 0.0
+    if item.domain == "mcq_aj":
+        from scripts.bench_llama_server import check_mcq_aj_answer
+
+        ok, pick = check_mcq_aj_answer(full_text, str(item.gold), valid_letters="ABCDEFGHIJ")
+        if ok:
+            return 1.0
+        return 0.05 if pick else 0.0
     if item.domain == "lego":
         _, reward, _ = verify_assembly_order(
             full_text,
@@ -198,29 +256,38 @@ def score_rollout(item: RLPrompt, content_text: str, reasoning_text: str) -> flo
     return 0.0
 
 
+def _logprob_chunk_fn(sl_bf16: torch.Tensor, tg: torch.Tensor) -> torch.Tensor:
+    sl = sl_bf16.float()
+    lse = torch.logsumexp(sl, dim=-1)
+    picked = sl.gather(dim=-1, index=tg.unsqueeze(-1)).squeeze(-1)
+    return picked - lse
+
+
 def compute_completion_logprobs(
     model: nn.Module,
     full_ids: torch.Tensor,
     prompt_len: int,
-    chunk_size: int = 256,
+    chunk_size: int = 128,
 ) -> torch.Tensor:
     """
     Compute exact per-token log-probabilities for the completion slice `[prompt_len:]`
-    using 256-token chunks over Qwen4's 248,320 vocab to keep VRAM tiny.
+    using checkpointed 128-token chunks over Qwen4's 248,320 vocab (~0.13 GB peak even at 3K tok!).
     Returns tensor of shape `(completion_len,)` in float32.
     """
     logits = model(input_ids=full_ids, use_cache=False).logits  # [1, T, V]
     comp_logits = logits[0, prompt_len - 1 : -1, :]  # [C, V]
     comp_targets = full_ids[0, prompt_len:]  # [C]
     c_len = int(comp_targets.shape[0])
+    use_ckpt = bool(torch.is_grad_enabled() and comp_logits.requires_grad)
 
     chunks: list[torch.Tensor] = []
     for start in range(0, c_len, chunk_size):
-        sl = comp_logits[start : start + chunk_size].float()
+        sl = comp_logits[start : start + chunk_size]
         tg = comp_targets[start : start + chunk_size]
-        lse = torch.logsumexp(sl, dim=-1)
-        picked = sl.gather(dim=-1, index=tg.unsqueeze(-1)).squeeze(-1)
-        chunks.append(picked - lse)
+        if use_ckpt:
+            chunks.append(torch.utils.checkpoint.checkpoint(_logprob_chunk_fn, sl, tg, use_reentrant=False))
+        else:
+            chunks.append(_logprob_chunk_fn(sl, tg))
 
     return torch.cat(chunks, dim=0)
 
@@ -270,6 +337,8 @@ def run_grpo_training(
     save_every: int = 10,
     count_actual_updates: bool = False,
     max_attempts: int | None = None,
+    r_weights: tuple[float, float] = (0.5, 0.5),
+    on_checkpoint_saved: Any = None,
     detach_prev_loops: bool = False,
     seed: int = 2026,
 ) -> None:
@@ -318,13 +387,14 @@ def run_grpo_training(
             break
 
         item = prompts[rng.randrange(len(prompts))]
-        train_r = rng.choice([2, 3])
-        active_effort = rng.choice(modes)
-        step_max_toks = (
-            int(max_new_tokens_off)
-            if (active_effort == "off" and max_new_tokens_off is not None)
-            else int(max_new_tokens)
-        )
+        train_r = rng.choices([2, 3], weights=list(r_weights), k=1)[0]
+        active_effort = item.effort if item.effort is not None else rng.choice(modes)
+        if item.max_new_tokens is not None:
+            step_max_toks = int(item.max_new_tokens)
+        elif active_effort == "off" and max_new_tokens_off is not None:
+            step_max_toks = int(max_new_tokens_off)
+        else:
+            step_max_toks = int(max_new_tokens)
         prompt_ids = format_qwen4_prompt_ids(tokenizer, item.prompt, active_effort, device)
         prompt_len = int(prompt_ids.shape[1])
 
@@ -487,12 +557,16 @@ def run_grpo_training(
             torch.save({"step": step, "optimizer": optimizer.state_dict()}, latest_dir / "trainer_state.pt")
             last_saved_step = step
             print(f"  -> Saved GRPO checkpoint (update {step}) to {latest_dir}")
+            if on_checkpoint_saved is not None:
+                on_checkpoint_saved(latest_dir, step)
 
     # Always save final weights even if the loop ended on a skipped prompt or hit max_attempts!
     if updates_done > last_saved_step:
         save_uploop_checkpoint(model, latest_dir, extra_state={"step": updates_done, "mode": "grpo"})
         torch.save({"step": updates_done, "optimizer": optimizer.state_dict()}, latest_dir / "trainer_state.pt")
         print(f"  -> Saved final GRPO checkpoint (update {updates_done}) to {latest_dir}")
+        if on_checkpoint_saved is not None:
+            on_checkpoint_saved(latest_dir, updates_done)
 
 
 # ---------------------------------------------------------------------------
