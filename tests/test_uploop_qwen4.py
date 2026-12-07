@@ -43,9 +43,11 @@ class TestPurePythonLogic(unittest.TestCase):
         ok, pred = check_math_equivalence(r"The sum is \boxed{1,024}.", "1024")
         self.assertTrue(ok)
         self.assertEqual(pred, "1,024")
-        # Audited RunPod edge cases: leading variable assignment & order-independent multi-roots
+        # Audited RunPod & Z840 AIME edge cases: leading variable assignment, multi-roots, zero-padded AIME golds
         self.assertTrue(check_math_equivalence(r"Thus \boxed{C = 4}.", "4")[0])
         self.assertTrue(check_math_equivalence(r"Roots are \boxed{-2,\ 1}.", "1,-2")[0])
+        self.assertTrue(check_math_equivalence(r"Final answer is \boxed{25}.", "025")[0])
+        self.assertTrue(check_math_equivalence(r"Final answer is \boxed{073}.", "73")[0])
         ok2, _ = check_math_equivalence(r"Final answer is \boxed{7}", "8")
         self.assertFalse(ok2)
 

@@ -105,6 +105,11 @@ def check_math_equivalence(pred_text: str, gold_answer: str) -> tuple[bool, str]
     if norm_p == norm_g:
         return True, pred
 
+    # Handle zero-padded integer answers (e.g. AIME-24 gold "025" vs predicted "25")
+    if re.fullmatch(r"[-+]?\d+", norm_p) and re.fullmatch(r"[-+]?\d+", norm_g):
+        if int(norm_p) == int(norm_g):
+            return True, pred
+
     # Handle order-independent comma-separated root lists (e.g. "-2, 1" vs "1, -2")
     if "," in norm_g and "," in norm_p and not (norm_g.startswith("(") or norm_g.startswith("[")):
         p_parts = sorted(x.strip() for x in norm_p.split(",") if x.strip())
