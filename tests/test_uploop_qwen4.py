@@ -52,11 +52,29 @@ class TestPurePythonLogic(unittest.TestCase):
         self.assertFalse(ok2)
 
     def test_mcq_verifier(self):
+        from scripts.bench_llama_server import check_livecodebench_tests, check_mcq_aj_answer
         from src.eval_harness import check_mcq_answer
 
         self.assertEqual(check_mcq_answer(r"Thus the correct choice is \boxed{C}.", "C"), (True, "C"))
         self.assertEqual(check_mcq_answer("Final answer: (b)", "B"), (True, "B"))
         self.assertEqual(check_mcq_answer("Final answer: A", "D"), (False, "A"))
+        # 10-choice MMLU-Pro STEM A..J check
+        self.assertEqual(check_mcq_aj_answer(r"Therefore \boxed{I}.", "I"), (True, "I"))
+        self.assertEqual(check_mcq_aj_answer("Final answer: H", "J"), (False, "H"))
+        # LiveCodeBench stdin & functional sandboxed graders
+        ok_stdin, _ = check_livecodebench_tests(
+            "```python\nn = int(input())\nprint(n * 2)\n```",
+            starter_code="",
+            test_cases=[{"input": "21\n", "output": "42\n", "testtype": "stdin"}],
+        )
+        self.assertTrue(ok_stdin)
+        ok_func, _ = check_livecodebench_tests(
+            "```python\nclass Solution:\n    def addTwo(self, a: int, b: int) -> int:\n        return a + b\n```",
+            starter_code="class Solution:\n    def addTwo(self, a: int, b: int) -> int:\n",
+            test_cases=[{"input": "3\n4\n", "output": "7", "testtype": "functional"}],
+            func_name="addTwo",
+        )
+        self.assertTrue(ok_func)
 
     def test_python_unit_test_verifier(self):
         from src.eval_harness import check_python_unit_tests
