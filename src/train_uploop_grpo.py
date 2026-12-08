@@ -16,6 +16,7 @@ import argparse
 import json
 import math
 import random
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -200,8 +201,55 @@ def _run_mbppplus_script(response_text: str, test_script: str, test_imports: lis
             return False
 
 
-def score_rollout(item: RLPrompt, content_text: str, reasoning_text: str) -> float:
-    """Deterministic verifiable reward in [0.0, 1.0]."""
+_LEAKED_TOOL_TAGS = ("<tool_call>", "</tool_call>", "<|tool_call|>", "<function=", "</function>")
+
+
+def check_code_format_clean(raw_text: str, required_fn: str | None = None) -> bool:
+    """Reject tool-call tag leakage and missing `def <name>(` headers on coding completions."""
+    if any(tag in raw_text for tag in _LEAKED_TOOL_TAGS):
+        return False
+    code = extract_python_code(raw_text)
+    if not code.strip():
+        return False
+    if required_fn and not re.search(rf"\bdef\s+{re.escape(required_fn)}\s*\(", code):
+        return False
+    return True
+
+
+def compute_dapo_advantages(
+    rewards: list[float],
+    truncated_flags: list[bool],
+    mask_truncated: bool = True,
+) -> tuple[list[float], list[bool], float, float] | None:
+    """
+    DAPO-style overlong-masked group advantage normalization.
+
+    Prevents implicit brevity/shortcut bias by masking truncated rollouts (`not hit_eos`)
+    that scored < 0.99 out of the policy gradient instead of giving them negative advantage!
+    Returns `(advantages, active_mask, active_mean, active_std)` or `None` if zero variance.
+    """
+    if len(rewards) < 2:
+        return None
+    if mask_truncated:
+        active_mask = [not (bool(tr) and float(r) < 0.99) for r, tr in zip(rewards, truncated_flags)]
+    else:
+        active_mask = [True] * len(rewards)
+
+    active_rews = [float(r) for r, ok in zip(rewards, active_mask) if ok]
+    if len(active_rews) < 2:
+        return None
+    t = torch.tensor(active_rews, dtype=torch.float32)
+    mean_v = float(t.mean().item())
+    std_v = float(t.std().item())
+    if std_v < 1e-5:
+        return None
+
+    advs = [((float(r) - mean_v) / (std_v + 1e-6)) if ok else 0.0 for r, ok in zip(rewards, active_mask)]
+    return advs, active_mask, mean_v, std_v
+
+
+def score_rollout(item: RLPrompt, content_text: str, reasoning_text: str, strict_code_format: bool = True) -> float:
+    """Deterministic verifiable reward in [0.0, 1.0] with optional clean-format code guardrails."""
     full_text = content_text if content_text else reasoning_text
     if item.domain == "math":
         ok, _ = check_math_equivalence(full_text, str(item.gold))
@@ -217,7 +265,11 @@ def score_rollout(item: RLPrompt, content_text: str, reasoning_text: str) -> flo
             item.gold["entry_point"],
             timeout_sec=6.0,
         )
-        return 1.0 if ok else 0.0
+        if not ok:
+            return 0.0
+        if strict_code_format and not check_code_format_clean(full_text, required_fn=item.gold.get("entry_point")):
+            return 0.15
+        return 1.0
     if item.domain == "mbppplus":
         ok = _run_mbppplus_script(
             full_text,
@@ -225,7 +277,11 @@ def score_rollout(item: RLPrompt, content_text: str, reasoning_text: str) -> flo
             test_imports=item.gold.get("test_imports"),
             timeout_sec=5.0,
         )
-        return 1.0 if ok else 0.0
+        if not ok:
+            return 0.0
+        if strict_code_format and not check_code_format_clean(full_text, required_fn=item.gold.get("entry_point")):
+            return 0.15
+        return 1.0
     if item.domain == "lcb":
         from scripts.bench_llama_server import check_livecodebench_tests
 
@@ -236,7 +292,11 @@ def score_rollout(item: RLPrompt, content_text: str, reasoning_text: str) -> flo
             func_name=str(item.gold.get("func_name", "")),
             timeout_sec=3.0,
         )
-        return 1.0 if ok else 0.0
+        if not ok:
+            return 0.0
+        if strict_code_format and not check_code_format_clean(full_text, required_fn=item.gold.get("func_name") or None):
+            return 0.15
+        return 1.0
     if item.domain == "mcq_aj":
         from scripts.bench_llama_server import check_mcq_aj_answer
 
@@ -331,6 +391,7 @@ def run_grpo_training(
     gate_lr: float = 2e-3,
     lora_lr: float = 2e-5,
     kl_beta: float = 0.04,
+    domain_kl_betas: dict[str, float] | None = None,
     clip_eps: float = 0.2,
     mu_epochs: int = 2,
     r1_anchor_every: int = 4,
@@ -338,6 +399,8 @@ def run_grpo_training(
     count_actual_updates: bool = False,
     max_attempts: int | None = None,
     r_weights: tuple[float, float] = (0.5, 0.5),
+    mask_truncated_rollouts: bool = True,
+    strict_code_format: bool = True,
     on_checkpoint_saved: Any = None,
     detach_prev_loops: bool = False,
     seed: int = 2026,
@@ -402,6 +465,7 @@ def run_grpo_training(
         model.eval()
         rollout_seqs: list[torch.Tensor] = []
         rewards: list[float] = []
+        truncated_flags: list[bool] = []
 
         with torch.no_grad(), loop_depth_context(model, train_r):
             # Generate group_size completions batched (contiguous repeat for all CUDA/QSA kernels)
@@ -426,45 +490,46 @@ def run_grpo_training(
             # Trim padding after first EOS in completion
             comp = seq[prompt_len:].tolist()
             cut = len(comp)
+            hit_eos = False
             for idx_t, tok in enumerate(comp):
                 if tok in eos_set:
                     cut = idx_t + 1
+                    hit_eos = True
                     break
             comp_trimmed = comp[:cut]
             if len(comp_trimmed) < 2:
                 continue
+            is_truncated = (not hit_eos) and (len(comp_trimmed) >= step_max_toks)
             full_seq = torch.cat([prompt_ids[0], torch.tensor(comp_trimmed, device=device, dtype=torch.long)]).unsqueeze(0)
             reasoning_txt, content_txt = parse_qwen4_output(tokenizer, comp_trimmed)
-            rew = score_rollout(item, content_txt, reasoning_txt)
+            rew = score_rollout(item, content_txt, reasoning_txt, strict_code_format=strict_code_format)
             rollout_seqs.append(full_seq)
             rewards.append(rew)
+            truncated_flags.append(is_truncated)
 
-        if len(rollout_seqs) < 2:
-            if not count_actual_updates:
-                updates_done = step
-            continue
-
-        rew_t = torch.tensor(rewards, dtype=torch.float32)
-        rew_mean = float(rew_t.mean().item())
-        rew_std = float(rew_t.std().item())
-
-        # Skip zero-variance groups (all right or all wrong) to avoid noisy zero-signal updates
-        if rew_std < 1e-5:
+        dapo_res = compute_dapo_advantages(rewards, truncated_flags, mask_truncated=mask_truncated_rollouts)
+        n_trunc = sum(1 for x in truncated_flags if x)
+        if dapo_res is None:
+            raw_mean = sum(rewards) / max(1, len(rewards))
             print(
                 f"[grpo upd {updates_done:3d}/{total_steps} | try {attempt:3d}] "
-                f"R={train_r} {item.domain:4s} eff={active_effort:3s} mean_r={rew_mean:.2f} (std=0, skip)"
+                f"R={train_r} {item.domain:8s} eff={active_effort:3s} mean_r={raw_mean:.2f} trunc={n_trunc}/{len(rewards)} (std=0/masked, skip)"
             )
             if not count_actual_updates:
                 updates_done = step
             continue
 
-        advantages = (rew_t - rew_mean) / (rew_std + 1e-6)
+        adv_list, active_mask, rew_mean, rew_std = dapo_res
+        active_indices = [i for i, ok in enumerate(active_mask) if ok]
+        active_seqs = [rollout_seqs[i] for i in active_indices]
+        active_advs = [adv_list[i] for i in active_indices]
+        step_kl_beta = float(domain_kl_betas.get(item.domain, kl_beta)) if domain_kl_betas else float(kl_beta)
 
-        # ---- 2. Compute Zero-VRAM Reference & Old Log-Probs ----
+        # ---- 2. Compute Zero-VRAM Reference & Old Log-Probs (active non-truncated rollouts only!) ----
         old_lps: list[torch.Tensor] = []
         ref_lps: list[torch.Tensor] = []
         with torch.no_grad():
-            for seq in rollout_seqs:
+            for seq in active_seqs:
                 with loop_depth_context(model, train_r):
                     old_lps.append(compute_completion_logprobs(model, seq, prompt_len).detach())
                 with reference_policy_context(model):
@@ -482,7 +547,7 @@ def run_grpo_training(
             ep_pg_loss = 0.0
             ep_kl_val = 0.0
 
-            for seq, adv, old_lp, ref_lp in zip(rollout_seqs, advantages.tolist(), old_lps, ref_lps):
+            for seq, adv, old_lp, ref_lp in zip(active_seqs, active_advs, old_lps, ref_lps):
                 with loop_depth_context(model, train_r):
                     cur_lp = compute_completion_logprobs(model, seq, prompt_len)
                     log_ratio = (cur_lp - old_lp).clamp(-10.0, 10.0)
@@ -495,11 +560,11 @@ def run_grpo_training(
                     log_r_ref = (ref_lp - cur_lp).clamp(-10.0, 10.0)
                     kl_k3 = (log_r_ref.exp() - log_r_ref - 1.0).mean()
 
-                    loss = (pg_loss + kl_beta * kl_k3) / len(rollout_seqs)
+                    loss = (pg_loss + step_kl_beta * kl_k3) / len(active_seqs)
                     loss.backward()
 
-                ep_pg_loss += float(pg_loss.detach().item()) / len(rollout_seqs)
-                ep_kl_val += float(kl_k3.detach().item()) / len(rollout_seqs)
+                ep_pg_loss += float(pg_loss.detach().item()) / len(active_seqs)
+                ep_kl_val += float(kl_k3.detach().item()) / len(active_seqs)
 
             # ---- 4. Periodic R=1 Zero-Tax KL Anchor (skipped when lora_only_on_loops=True since R=1 is 0-ULP exact!) ----
             if (
@@ -508,7 +573,7 @@ def run_grpo_training(
                 and (step % r1_anchor_every == 0)
                 and hasattr(model, "peft_config")
             ):
-                anchor_seq = rollout_seqs[0]
+                anchor_seq = active_seqs[0]
                 anchor_ref = ref_lps[0]
                 with loop_depth_context(model, 1):
                     cur_r1_lp = compute_completion_logprobs(model, anchor_seq, prompt_len)
@@ -536,6 +601,9 @@ def run_grpo_training(
             "effort": active_effort,
             "domain": item.domain,
             "mean_reward": round(rew_mean, 4),
+            "n_truncated": n_trunc,
+            "n_active": len(active_seqs),
+            "kl_beta_used": step_kl_beta,
             "pg_loss": round(step_pg_loss, 5),
             "kl_k3": round(step_kl_val, 5),
             "r1_anchor_kl": round(r1_kl_val, 5),
@@ -547,9 +615,9 @@ def run_grpo_training(
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
         print(
-            f"[grpo {step:4d}/{total_steps} | try {attempt:3d}] R={train_r} {item.domain:4s} eff={active_effort:3s} "
-            f"rew={rew_mean:.2f} pg={step_pg_loss:+.4f} kl={step_kl_val:.4f} r1kl={r1_kl_val:.4f} gnorm={grad_norm:.3f} "
-            f"| gate|a|={gstats['global_attn_abs_mean']:.4f} |m|={gstats['global_mlp_abs_mean']:.4f}"
+            f"[grpo {step:4d}/{total_steps} | try {attempt:3d}] R={train_r} {item.domain:8s} eff={active_effort:3s} "
+            f"rew={rew_mean:.2f} trunc={n_trunc} pg={step_pg_loss:+.4f} kl={step_kl_val:.4f} (b={step_kl_beta:.2f}) "
+            f"gnorm={grad_norm:.3f} | gate|a|={gstats['global_attn_abs_mean']:.4f} |m|={gstats['global_mlp_abs_mean']:.4f}"
         )
 
         if (step % save_every == 0) or (step == total_steps):

@@ -79,18 +79,39 @@ class TestPurePythonLogic(unittest.TestCase):
     def test_v3_rlvr_score_rollout_domains(self):
         if not HAS_TORCH:
             return
-        from src.train_uploop_grpo import RLPrompt, score_rollout
+        from src.train_uploop_grpo import RLPrompt, compute_dapo_advantages, score_rollout
 
         p_mbpp = RLPrompt(
             prompt_id="m1",
             domain="mbppplus",
             prompt="Double x",
-            gold={"test": "assert double(5) == 10\nassert double(-3) == -6\n", "test_imports": []},
+            gold={"test": "assert double(5) == 10\nassert double(-3) == -6\n", "test_imports": [], "entry_point": "double"},
             effort="off",
-            max_new_tokens=512,
+            max_new_tokens=768,
         )
         self.assertEqual(score_rollout(p_mbpp, "```python\ndef double(x): return x * 2\n```", ""), 1.0)
         self.assertEqual(score_rollout(p_mbpp, "```python\ndef double(x): return x + 2\n```", ""), 0.0)
+        # Format guardrail: leaked <tool_call> wrapper or missing `def <name>(` gets penalized (0.15 instead of 1.0!)
+        self.assertEqual(
+            score_rollout(p_mbpp, "<tool_call>\n```python\ndef double(x): return x * 2\n```\n</tool_call>", ""),
+            0.15,
+        )
+        self.assertEqual(
+            score_rollout(p_mbpp, "```python\ndouble = lambda x: x * 2\n```", ""),
+            0.15,
+        )
+
+        # DAPO overlong masking: group where ONLY failures were truncated -> skipped (returns None), never teaches laziness!
+        self.assertIsNone(compute_dapo_advantages([1.0, 0.0, 0.0, 1.0], [False, True, True, False], mask_truncated=True))
+        # Mixed group: truncated rollout gets 0.0 advantage & active_mask=False, clean win/loss keep exact +/- adv
+        res = compute_dapo_advantages([1.0, 0.0, 0.0, 0.0], [False, True, False, True], mask_truncated=True)
+        self.assertIsNotNone(res)
+        advs, mask, _, _ = res
+        self.assertEqual(mask, [True, False, True, False])
+        self.assertGreater(advs[0], 0.0)
+        self.assertEqual(advs[1], 0.0)
+        self.assertLess(advs[2], 0.0)
+        self.assertEqual(advs[3], 0.0)
 
         p_mcq = RLPrompt(prompt_id="q1", domain="mcq_aj", prompt="Pick G", gold="G", effort="low", max_new_tokens=1024)
         self.assertEqual(score_rollout(p_mcq, r"Answer: \boxed{G}", ""), 1.0)

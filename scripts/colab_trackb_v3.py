@@ -143,6 +143,7 @@ def _load_mbppplus_off_prompts(max_items: int = 300) -> list[RLPrompt]:
                 break
         if not fn_sig or not row.get("test"):
             continue
+        fn_name = fn_sig.split("def ", 1)[1].split("(", 1)[0].strip()
         text = (
             f"{str(row['prompt']).strip()}\n\n"
             f"Implement `{fn_sig}` and return ONLY valid Python code inside a ```python``` block."
@@ -152,9 +153,13 @@ def _load_mbppplus_off_prompts(max_items: int = 300) -> list[RLPrompt]:
                 prompt_id=f"mbppplus_{row.get('task_id', i)}",
                 domain="mbppplus",
                 prompt=text,
-                gold={"test": str(row["test"]), "test_imports": row.get("test_imports") or []},
+                gold={
+                    "test": str(row["test"]),
+                    "test_imports": row.get("test_imports") or [],
+                    "entry_point": fn_name,
+                },
                 effort="off",
-                max_new_tokens=512,
+                max_new_tokens=768,
             )
         )
         if len(prompts) >= max_items:
@@ -334,6 +339,7 @@ def main() -> None:
         gate_lr=args.gate_lr,
         lora_lr=args.lora_lr,
         kl_beta=args.kl_beta,
+        domain_kl_betas={"mbppplus": 0.08, "code": 0.08, "lcb": 0.07, "mcq_aj": 0.08, "math": 0.04},
         clip_eps=0.2,
         mu_epochs=args.grpo_mu_epochs,
         r1_anchor_every=999999,  # R=1 is mathematically 0-ULP untouched Qwen4!
@@ -341,6 +347,8 @@ def main() -> None:
         count_actual_updates=True,
         max_attempts=args.grpo_max_attempts,
         r_weights=(0.80, 0.20),  # 80% R=2 (our 83 tok/s Z840 star!), 20% R=3
+        mask_truncated_rollouts=True,  # DAPO overlong masking: never punish thorough thinking!
+        strict_code_format=True,       # Block <tool_call> leakage & dropped def headers!
         on_checkpoint_saved=_auto_export_gguf,
         detach_prev_loops=True,
         seed=2028,
