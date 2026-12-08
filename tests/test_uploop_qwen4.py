@@ -117,6 +117,41 @@ class TestPurePythonLogic(unittest.TestCase):
         self.assertEqual(score_rollout(p_mcq, r"Answer: \boxed{G}", ""), 1.0)
         self.assertEqual(score_rollout(p_mcq, r"Answer: \boxed{B}", ""), 0.05)
 
+    def test_soup_uploop_gguf_and_compute_curve_slicer(self):
+        import numpy as np
+
+        from scripts.export_uploop_gguf_sidecar import GGML_TYPE_F16, GGML_TYPE_F32, write_gguf_v3
+        from scripts.slice_compute_curve import find_crossover_cap, slice_by_budget
+        from scripts.soup_uploop_gguf import load_gguf_v3_tensors, soup_uploop_ggufs
+
+        with tempfile.TemporaryDirectory() as td:
+            p1 = Path(td) / "v2.gguf"
+            p2 = Path(td) / "v4.gguf"
+            p_out = Path(td) / "soup.gguf"
+            meta = {"general.type": "uploop_adapter", "uploop.version": 2, "uploop.loop_layers": [3, 7]}
+            g1 = np.full((4, 8), 0.10, dtype=np.float32)
+            g2 = np.full((4, 8), 0.30, dtype=np.float32)
+            a1 = np.full((2, 8), 1.0, dtype=np.float16)
+            a2 = np.full((2, 8), 3.0, dtype=np.float16)
+            write_gguf_v3(p1, meta, [("blk.3.uploop_gate_attn.r2", g1, GGML_TYPE_F32), ("blk.3.uploop.attn_q.lora_a", a1, GGML_TYPE_F16)])
+            write_gguf_v3(p2, meta, [("blk.3.uploop_gate_attn.r2", g2, GGML_TYPE_F32), ("blk.3.uploop.attn_q.lora_a", a2, GGML_TYPE_F16)])
+
+            rep = soup_uploop_ggufs([p1, p2], [0.5, 0.5], p_out)
+            self.assertEqual(rep["nonfinite_tensors"], 0)
+            self.assertEqual(rep["num_tensors"], 2)
+            out_meta, out_tensors = load_gguf_v3_tensors(p_out)
+            self.assertIn("v2.gguf", out_meta["uploop.soup_recipe"])
+            tmap = {n: arr for n, arr, _ in out_tensors}
+            self.assertTrue(np.allclose(tmap["blk.3.uploop_gate_attn.r2"], 0.20, atol=1e-5))
+            self.assertTrue(np.allclose(tmap["blk.3.uploop.attn_q.lora_a"].astype(np.float32), 2.0, atol=1e-3))
+
+        # Compute curve slicer + crossover detection (at 8192: Loop=1 > Base=0; at 16384: Base=2 > Loop=1 -> K*=8192)
+        base_rows = [{"passed": True, "gen_tokens": 10000}, {"passed": True, "gen_tokens": 12000}]
+        loop_rows = [{"passed": True, "gen_tokens": 4000}, {"passed": False, "gen_tokens": 32000}]
+        bc = slice_by_budget(base_rows, (2048, 4096, 8192, 16384, 32768), multiplier=1.0)
+        lc = slice_by_budget(loop_rows, (2048, 4096, 8192, 16384, 32768), multiplier=1.25)
+        self.assertEqual(find_crossover_cap(bc, lc), 8192)
+
     def test_python_unit_test_verifier(self):
         from src.eval_harness import check_python_unit_tests
 
