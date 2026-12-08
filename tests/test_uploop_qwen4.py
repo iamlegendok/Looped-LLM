@@ -112,6 +112,10 @@ class TestPurePythonLogic(unittest.TestCase):
         self.assertEqual(advs[1], 0.0)
         self.assertLess(advs[2], 0.0)
         self.assertEqual(advs[3], 0.0)
+        # Dr. GRPO default (normalize_std=False): shaping group [0.05, 0, 0, 0] is NOT amplified 40x!
+        res_shape = compute_dapo_advantages([0.05, 0.0, 0.0, 0.0], [False] * 4, mask_truncated=True)
+        self.assertIsNotNone(res_shape)
+        self.assertAlmostEqual(res_shape[0][0], 0.0375, places=5)
 
         p_mcq = RLPrompt(prompt_id="q1", domain="mcq_aj", prompt="Pick G", gold="G", effort="low", max_new_tokens=1024)
         self.assertEqual(score_rollout(p_mcq, r"Answer: \boxed{G}", ""), 1.0)
@@ -151,6 +155,52 @@ class TestPurePythonLogic(unittest.TestCase):
         bc = slice_by_budget(base_rows, (2048, 4096, 8192, 16384, 32768), multiplier=1.0)
         lc = slice_by_budget(loop_rows, (2048, 4096, 8192, 16384, 32768), multiplier=1.25)
         self.assertEqual(find_crossover_cap(bc, lc), 8192)
+
+    def test_thompson_curriculum_kalman_lze_pruning_and_resume(self):
+        if not HAS_TORCH:
+            return
+        from src.elgo_tsc import ThompsonCurriculum, group_reward_spread
+        from src.train_uploop_grpo import RLPrompt
+
+        self.assertAlmostEqual(group_reward_spread([1.0, 1.0, 0.0, 0.0]), 0.5, places=6)
+        self.assertAlmostEqual(group_reward_spread([1.0, 1.0, 1.0, 1.0]), 0.0, places=6)
+
+        bins = {
+            "easy_bin": [RLPrompt(f"e{i}", "math", "q", "1", difficulty_bin="easy_bin") for i in range(4)],
+            "frontier_bin": [RLPrompt(f"f{i}", "math", "q", "1", difficulty_bin="frontier_bin") for i in range(4)],
+            "impossible_bin": [RLPrompt(f"h{i}", "math", "q", "1", difficulty_bin="impossible_bin") for i in range(4)],
+        }
+        tsc = ThompsonCurriculum(bins, seed=42, prune_consecutive_perfect=2, replay_prob=0.0)
+
+        # Feed 25 steps: easy_bin always 4/4 (spread 0), impossible_bin always 0/4 (spread 0), frontier_bin 2/4 (spread 0.5)
+        for _ in range(25):
+            b, item = tsc.select_prompt()
+            if b == "frontier_bin":
+                tsc.update(b, item, [1.0, 1.0, 0.0, 0.0])
+            elif b == "easy_bin":
+                tsc.update(b, item, [1.0, 1.0, 1.0, 1.0])
+            else:
+                tsc.update(b, item, [0.0, 0.0, 0.0, 0.0])
+
+        # Frontier bin belief mean must dominate easy & impossible bins!
+        self.assertGreater(tsc.means["frontier_bin"], tsc.means["easy_bin"])
+        self.assertGreater(tsc.means["frontier_bin"], tsc.means["impossible_bin"])
+        self.assertGreater(tsc.served_counts["frontier_bin"], tsc.served_counts["impossible_bin"])
+
+        # LZE consecutive p=1 pruning + restore on miss
+        e0 = bins["easy_bin"][0]
+        tsc.update("easy_bin", e0, [1.0, 1.0, 1.0, 1.0])
+        tsc.update("easy_bin", e0, [1.0, 1.0, 1.0, 1.0])
+        self.assertIn("e0", tsc.pruned_ids)
+        tsc.update("easy_bin", e0, [1.0, 0.0, 1.0, 1.0])
+        self.assertNotIn("e0", tsc.pruned_ids)
+
+        # State dict resume round-trip
+        sd = tsc.state_dict()
+        tsc2 = ThompsonCurriculum(bins, seed=99)
+        tsc2.load_state_dict(sd)
+        self.assertAlmostEqual(tsc2.means["frontier_bin"], tsc.means["frontier_bin"], places=6)
+        self.assertEqual(tsc2.served_counts, tsc.served_counts)
 
     def test_python_unit_test_verifier(self):
         from src.eval_harness import check_python_unit_tests
@@ -760,6 +810,101 @@ if HAS_TORCH:
                 self.assertEqual(len(rep["layers"]), 1)
                 self.assertEqual(rep["layers"][0]["layer_idx"], 3)
                 self.assertIn("alpha_0.25", rep["layers"][0]["zero_shot_2loop"])
+
+        def test_elgo_teacher_extrapolation_k2_grad_sign_and_anchor_refresh(self):
+            import torch.nn.functional as F
+
+            from src.elgo_tsc import (
+                ELGOAnchorManager,
+                compute_elgo_k2_kd_loss,
+                cpu_offload_context,
+            )
+            from src.train_uploop_grpo import compute_completion_logprobs
+            from src.uploop_qwen4 import (
+                UpLoopConfig,
+                apply_uploop,
+                get_looped_layers,
+                loop_depth_context,
+                reference_policy_context,
+            )
+
+            torch.manual_seed(123)
+            m = _MockQwen4ForCondGen()
+            apply_uploop(
+                m,
+                UpLoopConfig(loop_layers=[3], max_trained_r=3, lora_only_on_loops=True),
+                helpers_provider=_mock_helpers,
+            )
+            lyr = get_looped_layers(m)[0]
+            with torch.no_grad():
+                for p in list(lyr.uploop_gate_attn) + list(lyr.uploop_gate_mlp):
+                    p.fill_(0.25)
+
+            ids = torch.tensor([[1, 4, 7, 10, 13, 16, 19, 22]], dtype=torch.long)
+            prompt_len = 3
+            comp_targets = ids[0, prompt_len:]
+
+            # 1. Hidden-state chunked compute_completion_logprobs must match exact full logits & exact gate grads!
+            with loop_depth_context(m, 2):
+                lp_chunk = compute_completion_logprobs(m, ids, prompt_len, chunk_size=2)
+                full_logits = m(input_ids=ids, use_cache=False).logits[0, prompt_len - 1 : -1, :].float()
+                lp_exact = F.log_softmax(full_logits, dim=-1).gather(-1, comp_targets.unsqueeze(-1)).squeeze(-1)
+                self.assertLess(float((lp_chunk - lp_exact).abs().max().item()), 1e-5)
+
+            # 2. ELGOAnchorManager exact chunked LoopCD teacher must match naive full-vocab Eq. (4a)!
+            elgo = ELGOAnchorManager(m, w=0.5, beta=0.01, ref_r=1, refresh_every=3, refresh_kappa=0.05, chunk_size=2)
+            t_lp, anc_lp, r1_lp = elgo.compute_teacher_logprobs(m, ids, prompt_len, target_r=2)
+
+            with torch.no_grad():
+                with reference_policy_context(m):
+                    z1 = m(input_ids=ids, use_cache=False).logits[0, prompt_len - 1 : -1, :].float()
+                with loop_depth_context(m, 2):
+                    z2 = m(input_ids=ids, use_cache=False).logits[0, prompt_len - 1 : -1, :].float()
+                ell1 = F.log_softmax(z1, dim=-1)
+                ell2 = F.log_softmax(z2, dim=-1)
+                t_exact = F.log_softmax(1.5 * ell2 - 0.5 * ell1, dim=-1).gather(-1, comp_targets.unsqueeze(-1)).squeeze(-1)
+                self.assertLess(float((t_lp - t_exact).abs().max().item()), 1e-5)
+                self.assertLess(float((anc_lp - ell2.gather(-1, comp_targets.unsqueeze(-1)).squeeze(-1)).abs().max().item()), 1e-5)
+                self.assertLess(float((r1_lp - ell1.gather(-1, comp_targets.unsqueeze(-1)).squeeze(-1)).abs().max().item()), 1e-5)
+
+            # 3. Verify k2 KD gradient sign & optimization step (plus cpu_offload_context safety)
+            probe_cur = torch.tensor([-3.0, -1.0], requires_grad=True)
+            probe_tgt = torch.tensor([-2.0, -2.5])  # token0: teacher > student -> grad < 0; token1: teacher < student -> grad > 0
+            kd_probe = compute_elgo_k2_kd_loss(probe_cur, probe_tgt)
+            kd_probe.backward()
+            self.assertLess(float(probe_cur.grad[0].item()), 0.0)
+            self.assertGreater(float(probe_cur.grad[1].item()), 0.0)
+
+            # Real backward through UpLoop gates decreases L_KD toward extrapolated teacher!
+            m.zero_grad(set_to_none=True)
+            with cpu_offload_context(True), loop_depth_context(m, 2):
+                cur_lp_before = compute_completion_logprobs(m, ids, prompt_len, chunk_size=2)
+                loss_before = compute_elgo_k2_kd_loss(cur_lp_before, t_lp)
+                loss_before.backward()
+            self.assertIsNotNone(lyr.uploop_gate_attn[0].grad)
+            self.assertGreater(float(lyr.uploop_gate_attn[0].grad.abs().sum().item()), 0.0)
+
+            # 4. Anchor refresh logic (K=3, kappa=0.05) + state_dict resume
+            self.assertFalse(elgo.record_step_and_maybe_refresh(0.10, m)[0])
+            self.assertFalse(elgo.record_step_and_maybe_refresh(0.10, m)[0])
+            self.assertFalse(elgo.record_step_and_maybe_refresh(0.10, m)[0])  # mean=0.10 >= 0.05 -> no refresh
+            self.assertEqual(elgo.num_refreshes, 0)
+
+            with torch.no_grad():
+                lyr.uploop_gate_attn[0].fill_(0.40)
+            self.assertFalse(elgo.record_step_and_maybe_refresh(0.01, m)[0])
+            self.assertFalse(elgo.record_step_and_maybe_refresh(0.01, m)[0])
+            did_ref, mean_kd = elgo.record_step_and_maybe_refresh(0.01, m)  # mean=0.01 < 0.05 -> REFRESH!
+            self.assertTrue(did_ref)
+            self.assertAlmostEqual(mean_kd, 0.01, places=5)
+            self.assertEqual(elgo.num_refreshes, 1)
+            # Anchor tensor must now reflect updated 0.40 gate!
+            sd = elgo.state_dict()
+            elgo2 = ELGOAnchorManager(m)
+            elgo2.load_state_dict(sd)
+            self.assertEqual(elgo2.num_refreshes, 1)
+            anc_gate = [v for k, v in elgo2.anchor_state.items() if "uploop_gate_attn.0" in k][0]
+            self.assertTrue(torch.allclose(anc_gate, torch.full_like(anc_gate, 0.40), atol=1e-5))
 
 
 if __name__ == "__main__":

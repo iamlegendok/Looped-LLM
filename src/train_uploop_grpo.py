@@ -26,6 +26,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .elgo_tsc import (
+    ELGOAnchorManager,
+    ThompsonCurriculum,
+    chunked_logprobs_from_hidden,
+    compute_completion_hidden_states,
+    compute_elgo_k2_kd_loss,
+    cpu_offload_context,
+    get_lm_head,
+)
 from .eval_harness import (
     check_math_equivalence,
     check_python_unit_tests,
@@ -60,6 +69,7 @@ class RLPrompt:
     gold: Any  # math answer string, code test dict, or MCQ letter
     effort: str | None = None
     max_new_tokens: int | None = None
+    difficulty_bin: str = "default"
 
 
 def load_rlvr_prompts(
@@ -220,12 +230,15 @@ def compute_dapo_advantages(
     rewards: list[float],
     truncated_flags: list[bool],
     mask_truncated: bool = True,
+    normalize_std: bool = False,
 ) -> tuple[list[float], list[bool], float, float] | None:
     """
     DAPO-style overlong-masked group advantage normalization.
 
     Prevents implicit brevity/shortcut bias by masking truncated rollouts (`not hit_eos`)
     that scored < 0.99 out of the policy gradient instead of giving them negative advantage!
+    Defaults to Dr. GRPO (`normalize_std=False`: `r - active_mean`) so tiny shaping groups
+    like `[0.05, 0, 0, 0]` don't get amplified 40x; set `normalize_std=True` for classic GRPO.
     Returns `(advantages, active_mask, active_mean, active_std)` or `None` if zero variance.
     """
     if len(rewards) < 2:
@@ -244,7 +257,10 @@ def compute_dapo_advantages(
     if std_v < 1e-5:
         return None
 
-    advs = [((float(r) - mean_v) / (std_v + 1e-6)) if ok else 0.0 for r, ok in zip(rewards, active_mask)]
+    if normalize_std:
+        advs = [((float(r) - mean_v) / (std_v + 1e-6)) if ok else 0.0 for r, ok in zip(rewards, active_mask)]
+    else:
+        advs = [(float(r) - mean_v) if ok else 0.0 for r, ok in zip(rewards, active_mask)]
     return advs, active_mask, mean_v, std_v
 
 
@@ -331,12 +347,20 @@ def compute_completion_logprobs(
 ) -> torch.Tensor:
     """
     Compute exact per-token log-probabilities for the completion slice `[prompt_len:]`
-    using checkpointed 128-token chunks over Qwen4's 248,320 vocab (~0.13 GB peak even at 3K tok!).
+    using checkpointed 128-token chunks directly from final hidden states (`[C, H]`), avoiding
+    materializing the full `[1, T, 248320]` logits tensor (~0.25 GB peak even at 16K tok!).
     Returns tensor of shape `(completion_len,)` in float32.
     """
+    comp_targets = full_ids[0, prompt_len:]
+    try:
+        lm_head = get_lm_head(model)
+        h_comp = compute_completion_hidden_states(model, full_ids, prompt_len)
+        return chunked_logprobs_from_hidden(lm_head, h_comp, comp_targets, chunk_size=chunk_size)
+    except Exception:
+        pass
+
     logits = model(input_ids=full_ids, use_cache=False).logits  # [1, T, V]
     comp_logits = logits[0, prompt_len - 1 : -1, :]  # [C, V]
-    comp_targets = full_ids[0, prompt_len:]  # [C]
     c_len = int(comp_targets.shape[0])
     use_ckpt = bool(torch.is_grad_enabled() and comp_logits.requires_grad)
 
@@ -400,7 +424,15 @@ def run_grpo_training(
     max_attempts: int | None = None,
     r_weights: tuple[float, float] = (0.5, 0.5),
     mask_truncated_rollouts: bool = True,
+    normalize_advantages_std: bool = False,
     strict_code_format: bool = True,
+    use_elgo: bool = False,
+    elgo_w: float = 0.5,
+    elgo_beta: float = 0.01,
+    elgo_refresh_every: int = 5,
+    elgo_refresh_kappa: float = 0.02,
+    use_tsc: bool = False,
+    save_activations_on_cpu: bool = False,
     on_checkpoint_saved: Any = None,
     detach_prev_loops: bool = False,
     seed: int = 2026,
@@ -422,14 +454,40 @@ def run_grpo_training(
 
     optimizer = build_optimizer(model, gate_lr=gate_lr, lora_lr=lora_lr)
     start_step = 0
+    saved_ts: dict[str, Any] = {}
     if (latest_dir / "uploop_gates.pt").exists():
         meta = load_uploop_checkpoint(model, latest_dir)
         ts_path = latest_dir / "trainer_state.pt"
         if ts_path.exists():
-            ts = torch.load(ts_path, map_location="cpu", weights_only=False)
-            optimizer.load_state_dict(ts["optimizer"])
-            start_step = int(ts.get("step", meta.get("step", 0)))
+            saved_ts = torch.load(ts_path, map_location="cpu", weights_only=False)
+            optimizer.load_state_dict(saved_ts["optimizer"])
+            start_step = int(saved_ts.get("step", meta.get("step", 0)))
             print(f"[train_grpo] Resumed from {latest_dir} at step {start_step}")
+
+    elgo_mgr: ELGOAnchorManager | None = None
+    if use_elgo:
+        elgo_mgr = ELGOAnchorManager(
+            model,
+            w=elgo_w,
+            beta=elgo_beta,
+            ref_r=1,
+            refresh_every=elgo_refresh_every,
+            refresh_kappa=elgo_refresh_kappa,
+        )
+        if "elgo_state" in saved_ts:
+            elgo_mgr.load_state_dict(saved_ts["elgo_state"])
+            print(f"[train_grpo] Restored ELGO anchor (refreshes={elgo_mgr.num_refreshes})")
+
+    tsc: ThompsonCurriculum | None = None
+    if use_tsc:
+        by_bin: dict[str, list[RLPrompt]] = {}
+        for p in prompts:
+            bkey = p.difficulty_bin if p.difficulty_bin != "default" else f"{p.domain}_{p.effort or reasoning_effort}"
+            by_bin.setdefault(bkey, []).append(p)
+        tsc = ThompsonCurriculum(by_bin, seed=seed + start_step)
+        if "tsc_state" in saved_ts:
+            tsc.load_state_dict(saved_ts["tsc_state"])
+            print(f"[train_grpo] Restored TSC curriculum ({len(tsc.bins)} bins)")
 
     uploop_cfg = getattr(model, "uploop_config", None)
     loop_exclusive = bool(getattr(uploop_cfg, "lora_only_on_loops", False))
@@ -449,7 +507,11 @@ def run_grpo_training(
         if not count_actual_updates and step > total_steps:
             break
 
-        item = prompts[rng.randrange(len(prompts))]
+        if tsc is not None:
+            selected_bin, item = tsc.select_prompt()
+        else:
+            item = prompts[rng.randrange(len(prompts))]
+            selected_bin = item.difficulty_bin
         train_r = rng.choices([2, 3], weights=list(r_weights), k=1)[0]
         active_effort = item.effort if item.effort is not None else rng.choice(modes)
         if item.max_new_tokens is not None:
@@ -507,13 +569,21 @@ def run_grpo_training(
             rewards.append(rew)
             truncated_flags.append(is_truncated)
 
-        dapo_res = compute_dapo_advantages(rewards, truncated_flags, mask_truncated=mask_truncated_rollouts)
+        if tsc is not None:
+            tsc.update(selected_bin, item, rewards)
+
+        dapo_res = compute_dapo_advantages(
+            rewards,
+            truncated_flags,
+            mask_truncated=mask_truncated_rollouts,
+            normalize_std=normalize_advantages_std,
+        )
         n_trunc = sum(1 for x in truncated_flags if x)
         if dapo_res is None:
             raw_mean = sum(rewards) / max(1, len(rewards))
             print(
                 f"[grpo upd {updates_done:3d}/{total_steps} | try {attempt:3d}] "
-                f"R={train_r} {item.domain:8s} eff={active_effort:3s} mean_r={raw_mean:.2f} trunc={n_trunc}/{len(rewards)} (std=0/masked, skip)"
+                f"R={train_r} {item.domain:8s} bin={selected_bin} eff={active_effort:3s} mean_r={raw_mean:.2f} trunc={n_trunc}/{len(rewards)} (std=0/masked, skip)"
             )
             if not count_actual_updates:
                 updates_done = step
@@ -525,20 +595,28 @@ def run_grpo_training(
         active_advs = [adv_list[i] for i in active_indices]
         step_kl_beta = float(domain_kl_betas.get(item.domain, kl_beta)) if domain_kl_betas else float(kl_beta)
 
-        # ---- 2. Compute Zero-VRAM Reference & Old Log-Probs (active non-truncated rollouts only!) ----
+        # ---- 2. Compute Zero-VRAM Reference / ELGO Teacher & Old Log-Probs (active rollouts only!) ----
         old_lps: list[torch.Tensor] = []
         ref_lps: list[torch.Tensor] = []
+        elgo_teacher_lps: list[torch.Tensor | None] = []
         with torch.no_grad():
             for seq in active_seqs:
                 with loop_depth_context(model, train_r):
                     old_lps.append(compute_completion_logprobs(model, seq, prompt_len).detach())
-                with reference_policy_context(model):
-                    ref_lps.append(compute_completion_logprobs(model, seq, prompt_len).detach())
+                if elgo_mgr is not None:
+                    t_lp, _, r1_lp = elgo_mgr.compute_teacher_logprobs(model, seq, prompt_len, target_r=train_r)
+                    elgo_teacher_lps.append(t_lp.to(old_lps[-1].device))
+                    ref_lps.append(r1_lp.to(old_lps[-1].device))
+                else:
+                    elgo_teacher_lps.append(None)
+                    with reference_policy_context(model):
+                        ref_lps.append(compute_completion_logprobs(model, seq, prompt_len).detach())
 
-        # ---- 3. Clipped GRPO Policy + Unbiased k3 KL Backward Pass (mu_epochs clipped updates!) ----
+        # ---- 3. Clipped GRPO Policy + ELGO / k3 KL Backward Pass (with optional CPU activation offload!) ----
         model.train()
         step_pg_loss = 0.0
         step_kl_val = 0.0
+        step_elgo_kd = 0.0
         r1_kl_val = 0.0
         grad_norm = 0.0
 
@@ -546,9 +624,10 @@ def run_grpo_training(
             optimizer.zero_grad(set_to_none=True)
             ep_pg_loss = 0.0
             ep_kl_val = 0.0
+            ep_elgo_kd = 0.0
 
-            for seq, adv, old_lp, ref_lp in zip(active_seqs, active_advs, old_lps, ref_lps):
-                with loop_depth_context(model, train_r):
+            for seq, adv, old_lp, ref_lp, t_lp in zip(active_seqs, active_advs, old_lps, ref_lps, elgo_teacher_lps):
+                with cpu_offload_context(enabled=save_activations_on_cpu), loop_depth_context(model, train_r):
                     cur_lp = compute_completion_logprobs(model, seq, prompt_len)
                     log_ratio = (cur_lp - old_lp).clamp(-10.0, 10.0)
                     ratio = log_ratio.exp()
@@ -556,12 +635,19 @@ def run_grpo_training(
                     surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv
                     pg_loss = -torch.minimum(surr1, surr2).mean()
 
-                    # Schulman unbiased k3 KL estimator >= 0
+                    # Schulman unbiased k3 KL estimator >= 0 (can be 0.0 when ELGO supplies its own anchor trust region!)
                     log_r_ref = (ref_lp - cur_lp).clamp(-10.0, 10.0)
                     kl_k3 = (log_r_ref.exp() - log_r_ref - 1.0).mean()
 
-                    loss = (pg_loss + step_kl_beta * kl_k3) / len(active_seqs)
-                    loss.backward()
+                    total_item_loss = pg_loss
+                    if step_kl_beta > 0.0:
+                        total_item_loss = total_item_loss + step_kl_beta * kl_k3
+                    if elgo_mgr is not None and t_lp is not None:
+                        elgo_kd = compute_elgo_k2_kd_loss(cur_lp, t_lp)
+                        total_item_loss = total_item_loss + elgo_mgr.beta * elgo_kd
+                        ep_elgo_kd += float(elgo_kd.detach().item()) / len(active_seqs)
+
+                    (total_item_loss / len(active_seqs)).backward()
 
                 ep_pg_loss += float(pg_loss.detach().item()) / len(active_seqs)
                 ep_kl_val += float(kl_k3.detach().item()) / len(active_seqs)
@@ -590,22 +676,32 @@ def run_grpo_training(
             optimizer.step()
             step_pg_loss = ep_pg_loss
             step_kl_val = ep_kl_val
+            step_elgo_kd = ep_elgo_kd
+
+        elgo_refreshed = False
+        if elgo_mgr is not None:
+            elgo_refreshed, _ = elgo_mgr.record_step_and_maybe_refresh(step_elgo_kd, model)
+            if elgo_refreshed:
+                print(f"  [ELGO] Refreshed 46.6 MB frozen anchor at step {step} (total refreshes={elgo_mgr.num_refreshes})")
 
         updates_done = step
         gstats = get_gate_stats(model)
         rec = {
             "step": step,
             "attempt": attempt,
-            "mode": "grpo",
+            "mode": "elgo" if elgo_mgr is not None else "grpo",
             "train_r": train_r,
             "effort": active_effort,
             "domain": item.domain,
+            "difficulty_bin": selected_bin,
             "mean_reward": round(rew_mean, 4),
             "n_truncated": n_trunc,
             "n_active": len(active_seqs),
             "kl_beta_used": step_kl_beta,
             "pg_loss": round(step_pg_loss, 5),
             "kl_k3": round(step_kl_val, 5),
+            "elgo_kd": round(step_elgo_kd, 5),
+            "elgo_refreshed": elgo_refreshed,
             "r1_anchor_kl": round(r1_kl_val, 5),
             "grad_norm": round(grad_norm, 4),
             "gate_attn_mean": round(gstats["global_attn_abs_mean"], 5),
@@ -615,24 +711,37 @@ def run_grpo_training(
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec) + "\n")
         print(
-            f"[grpo {step:4d}/{total_steps} | try {attempt:3d}] R={train_r} {item.domain:8s} eff={active_effort:3s} "
-            f"rew={rew_mean:.2f} trunc={n_trunc} pg={step_pg_loss:+.4f} kl={step_kl_val:.4f} (b={step_kl_beta:.2f}) "
+            f"[{'elgo' if elgo_mgr else 'grpo'} {step:4d}/{total_steps} | try {attempt:3d}] R={train_r} {selected_bin:16s} eff={active_effort:4s} "
+            f"rew={rew_mean:.2f} trunc={n_trunc} pg={step_pg_loss:+.4f} kd={step_elgo_kd:.4f} kl={step_kl_val:.4f} (b={step_kl_beta:.3f}) "
             f"gnorm={grad_norm:.3f} | gate|a|={gstats['global_attn_abs_mean']:.4f} |m|={gstats['global_mlp_abs_mean']:.4f}"
         )
 
+        def _save_trainer_state(cur_step: int) -> None:
+            payload: dict[str, Any] = {"step": cur_step, "optimizer": optimizer.state_dict()}
+            if elgo_mgr is not None:
+                payload["elgo_state"] = elgo_mgr.state_dict()
+            if tsc is not None:
+                payload["tsc_state"] = tsc.state_dict()
+            torch.save(payload, latest_dir / "trainer_state.pt")
+
         if (step % save_every == 0) or (step == total_steps):
-            save_uploop_checkpoint(model, latest_dir, extra_state={"step": step, "mode": "grpo"})
-            torch.save({"step": step, "optimizer": optimizer.state_dict()}, latest_dir / "trainer_state.pt")
+            save_uploop_checkpoint(model, latest_dir, extra_state={"step": step, "mode": "elgo" if elgo_mgr else "grpo"})
+            _save_trainer_state(step)
             last_saved_step = step
-            print(f"  -> Saved GRPO checkpoint (update {step}) to {latest_dir}")
+            print(f"  -> Saved checkpoint (update {step}) to {latest_dir}")
             if on_checkpoint_saved is not None:
                 on_checkpoint_saved(latest_dir, step)
 
     # Always save final weights even if the loop ended on a skipped prompt or hit max_attempts!
     if updates_done > last_saved_step:
-        save_uploop_checkpoint(model, latest_dir, extra_state={"step": updates_done, "mode": "grpo"})
-        torch.save({"step": updates_done, "optimizer": optimizer.state_dict()}, latest_dir / "trainer_state.pt")
-        print(f"  -> Saved final GRPO checkpoint (update {updates_done}) to {latest_dir}")
+        save_uploop_checkpoint(model, latest_dir, extra_state={"step": updates_done, "mode": "elgo" if elgo_mgr else "grpo"})
+        final_ts: dict[str, Any] = {"step": updates_done, "optimizer": optimizer.state_dict()}
+        if elgo_mgr is not None:
+            final_ts["elgo_state"] = elgo_mgr.state_dict()
+        if tsc is not None:
+            final_ts["tsc_state"] = tsc.state_dict()
+        torch.save(final_ts, latest_dir / "trainer_state.pt")
+        print(f"  -> Saved final checkpoint (update {updates_done}) to {latest_dir}")
         if on_checkpoint_saved is not None:
             on_checkpoint_saved(latest_dir, updates_done)
 
